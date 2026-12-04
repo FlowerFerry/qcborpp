@@ -6,12 +6,12 @@
  *
  * Confirmed design contract:
  *
- *   get_int64() / get_uint64()  -- "very loose", forced-cast semantics.
- *       Accept any numeric CBOR type and apply the same C++ cast as the
- *       prefetch cache: static_cast for integers and
- *       static_cast<...>(std::llround(x)) for floating point. Out-of-range
- *       results wrap or produce an implementation-defined value; they are
- *       NOT errors and must never throw for a numeric input.
+ *   get_int64() / get_uint64()  -- "very loose", saturating conversion.
+ *       Accept any numeric CBOR type. Integer sources use static_cast
+ *       (two's-complement wrap). Floating-point sources are rounded half
+ *       away from zero; NaN -> 0; +/-Inf and out-of-range values saturate
+ *       to the target type's bounds. get_uint64 negative values that fit in
+ *       int64_t wrap; values below INT64_MIN become 0.
  *
  *   get_double()  -- also "very loose": accepts double/float/int64/uint64
  *       and applies static_cast<double> (precision loss is allowed).
@@ -29,8 +29,8 @@
  *
  * These tests catch the pre-fix behavior where the non-prefetch get_* path
  * used QCBOR's checked Convert calls (throwing 69/70/76) while the cache used
- * forced casts, and where the non-prefetch as_* path delegated to QCBOR's
- * converting getters instead of enforcing an exact type check.
+ * saturating conversions, and where the non-prefetch as_* path delegated to
+ * QCBOR's converting getters instead of enforcing an exact type check.
  *
  * Tag: [numeric_contract][R01]
  */
@@ -198,9 +198,9 @@ constexpr uint64_t U64_2_POW_63 = 9223372036854775808ULL;   // 2^63
 
 } // namespace
 
-// ── get_int64: very loose, forced cast ──
+// ── get_int64: very loose, saturating conversion ──
 
-TEST_CASE("R01: get_int64 forced-casts uint64 in both modes",
+TEST_CASE("R01: get_int64 converts uint64 in both modes",
           "[numeric_contract][R01]") {
     // static_cast<int64_t>(uint64) is implementation-defined but deterministic;
     // assert the exact value produced by the same cast the cache performs.
@@ -209,7 +209,7 @@ TEST_CASE("R01: get_int64 forced-casts uint64 in both modes",
                     set_uint64(U64_2_POW_63), get_i64);
 }
 
-TEST_CASE("R01: get_int64 forced-casts in-range doubles in both modes",
+TEST_CASE("R01: get_int64 converts in-range doubles in both modes",
           "[numeric_contract][R01]") {
     expect_i64_both(static_cast<int64_t>(std::llround(3.14)), set_double(3.14), get_i64);
     expect_i64_both(static_cast<int64_t>(std::llround(
@@ -231,9 +231,9 @@ TEST_CASE("R01: get_int64 defines non-finite and out-of-range doubles",
                     set_double(9223372036854775808.0), get_i64); // 2^63
 }
 
-// ── get_uint64: very loose, forced cast ──
+// ── get_uint64: very loose, saturating conversion ──
 
-TEST_CASE("R01: get_uint64 forced-casts int64 in both modes",
+TEST_CASE("R01: get_uint64 converts int64 in both modes",
           "[numeric_contract][R01]") {
     expect_u64_both(static_cast<uint64_t>(int64_t(-1)), set_int64(-1), get_u64);
     expect_u64_both(static_cast<uint64_t>(std::numeric_limits<int64_t>::min()),
@@ -241,7 +241,7 @@ TEST_CASE("R01: get_uint64 forced-casts int64 in both modes",
     expect_u64_both(42, set_int64(42), get_u64);
 }
 
-TEST_CASE("R01: get_uint64 forced-casts in-range doubles in both modes",
+TEST_CASE("R01: get_uint64 converts in-range doubles in both modes",
           "[numeric_contract][R01]") {
     expect_u64_both(3, set_double(3.0), get_u64);
     expect_u64_both(static_cast<uint64_t>(std::llround(-3.14)), set_double(-3.14), get_u64);
@@ -353,9 +353,9 @@ TEST_CASE("R01: in-range conversions are unchanged in both modes",
     expect_i64_both(42, set_int64(42), as_i64);
 }
 
-// ── array path: scalars are always cached; it is the forced-cast reference ──
+// ── array path: scalars are always cached; it is the conversion reference ──
 
-TEST_CASE("R01: array scalar get_* uses the same forced casts",
+TEST_CASE("R01: array scalar get_* uses the same conversions",
           "[numeric_contract][R01]") {
     for (bool prefetch : {true, false}) {
         auto i = run_array_case(prefetch,

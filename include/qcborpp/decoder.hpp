@@ -619,7 +619,7 @@ class item_proxy {
         dec_->check_err();
     }
 
-    // ── shared forced-cast conversions ──
+    // ── shared saturating conversions ──
     // The prefetch cache and the lazy path both funnel through these, so the
     // two decode modes cannot drift apart.
     static int64_t  float_to_i64(double x);
@@ -1546,7 +1546,11 @@ inline bool item_proxy::get_or(bool default_val) const noexcept {
     try { return as_bool(); } catch (...) { return default_val; }
 }
 
-// ── loose numeric getters (forced-cast conversions) ──
+// ── loose numeric getters (saturating conversions) ──
+
+// Float-to-integer rules: in-range finite values are rounded half away from
+// zero; NaN -> 0; +/-Inf and out-of-range values saturate to the target bounds.
+// get_uint64 negative values that fit in int64_t wrap; below INT64_MIN -> 0.
 
 inline int64_t item_proxy::float_to_i64(double x) {
     if (std::isnan(x)) return 0;

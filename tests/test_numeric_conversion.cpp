@@ -2,8 +2,9 @@
  * tests/test_numeric_conversion.cpp
  *
  * Boundary / edge-case tests for item_proxy numeric conversions.
- * get_int64 / get_uint64 are loose forced-cast getters: integer conversions
- * use static_cast and wrap, float conversions use static_cast(llround).
+ * get_int64 / get_uint64 are loose saturating getters: integer conversions
+ * use static_cast and wrap; float conversions use llround, NaN -> 0, and
+ * out-of-range values saturate (get_uint64 negatives in int64 range wrap).
  * as_int64 / as_uint64 / as_double are strict exact-type getters (61 on a
  * decoded-type mismatch). Values below exercise overflow, wrap-around,
  * NaN/Inf and precision loss. Cross-mode (prefetch vs lazy) parity lives in
@@ -53,7 +54,7 @@ static const_byte_span encode_float_no_preferred(uint8_t* buf, size_t sz, float 
 
 // ===== get_int64 — boundary =====
 
-TEST_CASE("get_int64: from UINT64_MAX forced-casts", "[numeric_convert]") {
+TEST_CASE("get_int64: from UINT64_MAX wraps", "[numeric_convert]") {
     uint8_t buf[128];
     auto data = encode_one(buf, sizeof(buf), "v", UINT64_MAX);
     decoder dec(data);
@@ -118,7 +119,7 @@ TEST_CASE("get_int64: from -Inf saturates to INT64_MIN", "[numeric_convert]") {
     REQUIRE_FALSE(dec.finish());
 }
 
-TEST_CASE("get_uint64: from negative double forced-casts", "[numeric_convert]") {
+TEST_CASE("get_uint64: from negative double wraps", "[numeric_convert]") {
     uint8_t buf[128];
     auto data = encode_one(buf, sizeof(buf), "v", -3.14);
     decoder dec(data);
