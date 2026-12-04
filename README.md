@@ -290,6 +290,7 @@ m["homepage"]    = std::string_view{"https://example.com"};  // plain text...
 enc.add_uri("https://example.com");                          // ...or tagged URI
 enc.add_b64_text("SGVsbG8=");
 enc.add_binary_uuid(byte_span{uuid_bytes.data(), 16});
+enc.add_text_uuid("550e8400-e29b-41d4-a716-446655440000");   // text form, hyphens allowed
 enc.add_regex("^[a-z]+@[a-z]+\\\\.com$");
 enc.add_mime_data("{\"key\": 1}");
 
@@ -756,7 +757,8 @@ encoder& enc.add_b64_text(std::string_view b64, bool as_tag = true);
 encoder& enc.add_b64url_text(std::string_view b64url, bool as_tag = true);
 encoder& enc.add_regex(std::string_view regex, bool as_tag = true);
 encoder& enc.add_mime_data(std::string_view data, bool as_tag = true);
-encoder& enc.add_binary_uuid(const_byte_span uuid, bool as_tag = true);
+encoder& enc.add_binary_uuid(const_byte_span uuid, bool as_tag = true);  // exactly 16 bytes
+encoder& enc.add_text_uuid(std::string_view text, bool as_tag = true);   // 32 hex or 8-4-4-4-12
 ```
 
 #### `dynamic_encoder` (auto-sizing)
@@ -911,7 +913,7 @@ decoder dec(const_byte_span data);
 | `as_time_point()` | Extract as `std::chrono::system_clock::time_point` (tag 1) |
 | `as_days_duration()` | Extract as `std::chrono::duration<int64_t, std::ratio<86400>>` (tag 100) |
 | `as_uri()` / `as_b64_text()` / `as_b64url()` | Tagged tag getters |
-| `as_regex()` / `as_mime_data()` / `as_uuid()` | Tagged tag getters |
+| `as_regex()` / `as_mime_data()` / `as_uuid()` | Tagged tag getters (`as_uuid()` requires tag 37 and exactly 16 bytes; `as_mime_data()` reports `is_binary` for tag 257) |
 | `as_bignum()` | Bignum getter |
 | `as_decimal_fraction()` / `as_bigfloat()` | Arithmetic type getters |
 | `type()` | Query CBOR type without consuming |
@@ -919,10 +921,13 @@ decoder dec(const_byte_span data);
 | `is_string()` / `is_bytes()` / `is_bool()` | Type queries |
 | `is_bool_true()` / `is_bool_false()` / `is_null()` / `is_undef()` | Literal queries |
 | `is_map()` / `is_array()` / `is_tag()` | Container queries |
+| `tag_number()` | Outermost tag number (257 for binary MIME; `nullopt` when untagged) |
 | `operator[](std::string_view)` | Chain into nested map by key |
 | `operator[](int64_t)` | Chain into nested map by integer key |
 
 Float-to-integer conversion in `get_int64()` / `get_uint64()` uses a saturating rule: finite in-range values are rounded half away from zero; `NaN` becomes 0; `+/-Inf` and out-of-range values saturate to the target type's bounds. `get_uint64()` wraps negative values that fit in `int64_t` and maps values below `INT64_MIN` to 0.
+
+Tagged `as_*()` getters enforce the same type/tag rules in the prefetch cache, the array path, and the lazy path. The default is `tag_requirement::must_be_tag`; pass `optional_tag` or `must_not_be_tag` to accept the untagged content type, and add `allow_additional` to permit extra outer tags. `as_uuid()` requires tag 37 and exactly 16 bytes. `as_mime_data()` reports `is_binary = true` for tag 257 and `false` for tag 36.
 
 #### `array_scope` — returned by `dec.array()`
 | Method | Description |

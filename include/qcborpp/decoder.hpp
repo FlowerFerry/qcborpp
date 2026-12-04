@@ -21,8 +21,12 @@
 #include <optional>
 #include <cmath>
 #include <limits>
+#include <initializer_list>
 
 namespace qcborpp {
+
+static_assert(QCBOR_MAX_TAGS_PER_ITEM <= 4,
+              "decoded_item::uTags is sized for QCBOR's maximum tag nesting");
 
 // Forward declarations
 class decoder;
@@ -627,6 +631,16 @@ class item_proxy {
     static int64_t  loose_i64(const decoded_item& di, decoder& dec);
     static uint64_t loose_u64(const decoded_item& di, decoder& dec);
     static double   loose_f64(const decoded_item& di, decoder& dec);
+    static bool     is_known_tagged_type(cbor_type t) noexcept;
+
+    // Cached tagged getters use the same tag/type rules as QCBOR's Spiffy
+    // decode functions (CheckTagRequirement).
+    static bool tag_requirement_ok(const decoded_item& di,
+                                   std::initializer_list<cbor_type> tagged,
+                                   std::initializer_list<cbor_type> content,
+                                   tag_requirement req);
+    static int64_t cached_epoch_value(const decoded_item& di, decoder& dec);
+    static int64_t epoch_from_double(double d, decoder& dec);
 
     // Fetch the item behind a label-only proxy (lazy path) and convert it.
     decoded_item fetch_item() const;
@@ -1770,10 +1784,87 @@ inline array_scope item_proxy::as_array() {
 
 // ── item_proxy tagged getters ──
 
-#define QCBORPP_TAGGED_SZ_GETTER(fn_name, spiffy_fn) \
+// Mirror QCBOR's CheckTagRequirement for cached items: extra tags require
+// allow_additional; must_be_tag checks the tagged type; otherwise the
+// content type is tried first, must_not_be_tag fails, and optional_tag
+// falls back to the tagged type.
+inline bool item_proxy::tag_requirement_ok(
+        const decoded_item& di,
+        std::initializer_list<cbor_type> tagged,
+        std::initializer_list<cbor_type> content,
+        tag_requirement req) {
+    const uint8_t r = static_cast<uint8_t>(req);
+    const uint8_t base = r & static_cast<uint8_t>(
+        ~static_cast<uint8_t>(tag_requirement::allow_additional));
+    const bool allow_extra =
+        (r & static_cast<uint8_t>(tag_requirement::allow_additional)) != 0;
+
+    if (!allow_extra && di.tag_count != 0)
+        return false;
+
+    auto in = [](cbor_type t, std::initializer_list<cbor_type> list) {
+        for (cbor_type v : list) if (v == t) return true;
+        return false;
+    };
+
+    if (base == static_cast<uint8_t>(tag_requirement::must_be_tag))
+        return in(di.type, tagged);
+
+    if (in(di.type, content))
+        return true;
+
+    if (base == static_cast<uint8_t>(tag_requirement::must_not_be_tag))
+        return false;
+
+    return in(di.type, tagged);
+}
+
+// QCBOR's DecodeDateEpoch / DecodeDaysEpoch: UINT64 is always a date
+// overflow; DOUBLE/FLOAT are truncated after an overflow check.
+inline int64_t item_proxy::epoch_from_double(double d, decoder& dec) {
+    const double dDateMax =
+        static_cast<double>(std::numeric_limits<int64_t>::max() - 0x7ff);
+    const double dDateMin =
+        static_cast<double>(std::numeric_limits<int64_t>::min() + 0x7ff);
+    if (std::isnan(d) || d > dDateMax || d < dDateMin) {
+        dec.ctx_.uLastError = QCBOR_ERR_DATE_OVERFLOW;
+        dec.check_err();
+        return 0;
+    }
+    return static_cast<int64_t>(d);
+}
+
+inline int64_t item_proxy::cached_epoch_value(
+        const decoded_item& di, decoder& dec) {
+    switch (di.type) {
+    case cbor_type::date_epoch:
+    case cbor_type::days_epoch:
+    case cbor_type::int64:
+        return di.value.int64_val;
+    case cbor_type::uint64:
+        dec.ctx_.uLastError = QCBOR_ERR_DATE_OVERFLOW;
+        dec.check_err();
+        return 0;
+    case cbor_type::double_v:
+        return epoch_from_double(di.value.double_val, dec);
+    case cbor_type::float_v:
+        return epoch_from_double(static_cast<double>(di.value.float_val), dec);
+    default:
+        dec.ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec.check_err();
+        return 0;
+    }
+}
+
+#define QCBORPP_TAGGED_SZ_GETTER(fn_name, spiffy_fn, cached_type) \
 inline std::string_view item_proxy::fn_name(tag_requirement tag_req) const { \
     if (has_cached_) { \
-        (void)tag_req; \
+        if (!tag_requirement_ok(cached_, {cached_type}, \
+                                {cbor_type::text_string}, tag_req)) { \
+            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE; \
+            dec_->check_err(); \
+            return {}; \
+        } \
         return cached_.value.text; \
     } \
     UsefulBufC result{nullptr, 0}; \
@@ -1788,22 +1879,33 @@ inline std::string_view item_proxy::fn_name(tag_requirement tag_req) const { \
     return {static_cast<const char*>(result.ptr), result.len}; \
 }
 
-QCBORPP_TAGGED_SZ_GETTER(as_date_string, QCBORDecode_GetDateString)
-QCBORPP_TAGGED_SZ_GETTER(as_days_string, QCBORDecode_GetDaysString)
-QCBORPP_TAGGED_SZ_GETTER(as_uri,         QCBORDecode_GetURI)
-QCBORPP_TAGGED_SZ_GETTER(as_b64_text,    QCBORDecode_GetB64)
-QCBORPP_TAGGED_SZ_GETTER(as_b64url,      QCBORDecode_GetB64URL)
-QCBORPP_TAGGED_SZ_GETTER(as_regex,       QCBORDecode_GetRegex)
+QCBORPP_TAGGED_SZ_GETTER(as_date_string, QCBORDecode_GetDateString,
+                         cbor_type::date_string)
+QCBORPP_TAGGED_SZ_GETTER(as_days_string, QCBORDecode_GetDaysString,
+                         cbor_type::days_string)
+QCBORPP_TAGGED_SZ_GETTER(as_uri,         QCBORDecode_GetURI,
+                         cbor_type::uri)
+QCBORPP_TAGGED_SZ_GETTER(as_b64_text,    QCBORDecode_GetB64,
+                         cbor_type::base64)
+QCBORPP_TAGGED_SZ_GETTER(as_b64url,      QCBORDecode_GetB64URL,
+                         cbor_type::base64url)
+QCBORPP_TAGGED_SZ_GETTER(as_regex,       QCBORDecode_GetRegex,
+                         cbor_type::regex)
 
 #undef QCBORPP_TAGGED_SZ_GETTER
 
 // ── item_proxy tagged int getters ──
 
-#define QCBORPP_TAGGED_INT_GETTER(fn_name, spiffy_fn) \
+#define QCBORPP_TAGGED_INT_GETTER(fn_name, spiffy_fn, cached_type, ...) \
 inline int64_t item_proxy::fn_name(tag_requirement tag_req) const { \
     if (has_cached_) { \
-        (void)tag_req; \
-        return cached_.value.int64_val; \
+        if (!tag_requirement_ok(cached_, {cached_type}, \
+                                {__VA_ARGS__}, tag_req)) { \
+            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE; \
+            dec_->check_err(); \
+            return 0; \
+        } \
+        return cached_epoch_value(cached_, *dec_); \
     } \
     int64_t result = 0; \
     if (is_int_label_) { \
@@ -1817,8 +1919,13 @@ inline int64_t item_proxy::fn_name(tag_requirement tag_req) const { \
     return result; \
 }
 
-QCBORPP_TAGGED_INT_GETTER(as_date_epoch, QCBORDecode_GetEpochDate)
-QCBORPP_TAGGED_INT_GETTER(as_days_epoch,  QCBORDecode_GetEpochDays)
+QCBORPP_TAGGED_INT_GETTER(as_date_epoch, QCBORDecode_GetEpochDate,
+                          cbor_type::date_epoch,
+                          cbor_type::int64, cbor_type::uint64,
+                          cbor_type::double_v, cbor_type::float_v)
+QCBORPP_TAGGED_INT_GETTER(as_days_epoch,  QCBORDecode_GetEpochDays,
+                          cbor_type::days_epoch,
+                          cbor_type::int64, cbor_type::uint64)
 
 #undef QCBORPP_TAGGED_INT_GETTER
 
@@ -1840,10 +1947,18 @@ inline const_byte_span item_proxy::as_bignum() const {
     // Array path next() consumes via VGetNext and caches; map path
     // via InMapN/InMapSZ falls through to Spiffy.
     if (has_cached_) {
+        // as_bignum has no tag_req parameter: it is always must_be_tag with
+        // no additional tags allowed, matching QCBORDecode_GetBignum.
+        if (cached_.tag_count != 0) {
+            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+            dec_->check_err();
+            return {};
+        }
         if (cached_.type != cbor_type::pos_bignum &&
             cached_.type != cbor_type::neg_bignum) {
             dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
             dec_->check_err();
+            return {};
         }
         return cached_.value.bytes;
     }
@@ -1868,6 +1983,14 @@ inline const_byte_span item_proxy::as_bignum() const {
 inline exp_and_mantissa item_proxy::as_decimal_fraction(tag_requirement tag_req) const {
     // Cache fast path — convert_item now caches exp_mantissa.
     if (has_cached_) {
+        const bool allow_extra =
+            (static_cast<uint8_t>(tag_req) &
+             static_cast<uint8_t>(tag_requirement::allow_additional)) != 0;
+        if (!allow_extra && cached_.tag_count != 0) {
+            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+            dec_->check_err();
+            return exp_and_mantissa{0, 0};
+        }
         if (cached_.type != cbor_type::decimal_fraction &&
             cached_.type != cbor_type::decimal_fraction_pos_bignum &&
             cached_.type != cbor_type::decimal_fraction_neg_bignum) {
@@ -1900,6 +2023,14 @@ inline exp_and_mantissa item_proxy::as_decimal_fraction(tag_requirement tag_req)
 inline exp_and_mantissa item_proxy::as_bigfloat(tag_requirement tag_req) const {
     // Cache fast path — convert_item now caches exp_mantissa.
     if (has_cached_) {
+        const bool allow_extra =
+            (static_cast<uint8_t>(tag_req) &
+             static_cast<uint8_t>(tag_requirement::allow_additional)) != 0;
+        if (!allow_extra && cached_.tag_count != 0) {
+            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+            dec_->check_err();
+            return exp_and_mantissa{0, 0};
+        }
         if (cached_.type != cbor_type::bigfloat &&
             cached_.type != cbor_type::bigfloat_pos_bignum &&
             cached_.type != cbor_type::bigfloat_neg_bignum) {
@@ -1930,9 +2061,24 @@ inline exp_and_mantissa item_proxy::as_bigfloat(tag_requirement tag_req) const {
 
 inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requirement tag_req) const {
     if (has_cached_) {
-        (void)tag_req;
-        if (is_binary) *is_binary = false;
-        return cached_.value.text;
+        // QCBOR tries the text tag spec first, then the binary tag spec.
+        if (tag_requirement_ok(cached_, {cbor_type::mime},
+                               {cbor_type::text_string}, tag_req)) {
+            if (is_binary) *is_binary = false;
+            return cached_.value.text;
+        }
+        if (tag_requirement_ok(cached_, {cbor_type::binary_mime},
+                               {cbor_type::byte_string}, tag_req)) {
+            if (is_binary) *is_binary = true;
+            const auto& b = cached_.value.bytes;
+            return b.empty() ? std::string_view{}
+                             : std::string_view(
+                                   reinterpret_cast<const char*>(b.data()),
+                                   b.size());
+        }
+        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec_->check_err();
+        return {};
     }
     UsefulBufC result{nullptr, 0};
     bool is_tag257 = false;
@@ -1950,7 +2096,17 @@ inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requiremen
 
 inline const_byte_span item_proxy::as_uuid(tag_requirement tag_req) const {
     if (has_cached_) {
-        (void)tag_req;
+        if (!tag_requirement_ok(cached_, {cbor_type::uuid},
+                                {cbor_type::byte_string}, tag_req)) {
+            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+            dec_->check_err();
+            return {};
+        }
+        if (cached_.value.bytes.size() != 16) {
+            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+            dec_->check_err();
+            return {};
+        }
         return cached_.value.bytes;
     }
     UsefulBufC result{nullptr, 0};
@@ -1962,6 +2118,11 @@ inline const_byte_span item_proxy::as_uuid(tag_requirement tag_req) const {
         QCBORDecode_GetBinaryUUID(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result);
     }
     dec_->auto_rewind_check();
+    if (result.len != 16) {
+        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec_->check_err();
+        return {};
+    }
     return {static_cast<const uint8_t*>(result.ptr), result.len};
 }
 
@@ -2015,17 +2176,55 @@ inline bool item_proxy::is_container() const {
     auto t = type(); return t == cbor_type::map || t == cbor_type::array;
 }
 
-inline bool item_proxy::is_tag() const {
-    auto t = static_cast<uint8_t>(type());
+inline bool item_proxy::is_known_tagged_type(cbor_type t) noexcept {
+    const auto v = static_cast<uint8_t>(t);
     // Tagged types: bignums (9-12), decimal_fraction/bigfloat (14-19),
     // wrapped_cbor (36), text-tag group (44-49), binary_mime/days (76-78)
-    return (t >= 9 && t <= 12) || (t >= 14 && t <= 19)
-        || t == 36 || (t >= 44 && t <= 49) || (t >= 76 && t <= 78);
+    return (v >= 9 && v <= 12) || (v >= 14 && v <= 19)
+        || v == 36 || (v >= 44 && v <= 49) || (v >= 76 && v <= 78);
+}
+
+inline bool item_proxy::is_tag() const {
+    if (has_cached_)
+        return is_known_tagged_type(cached_.type) || cached_.tag_count != 0;
+
+    QCBORItem item{};
+    if (is_int_label_) {
+        QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
+                                  QCBOR_TYPE_ANY, &item);
+        dec_->auto_rewind_check();
+    } else if (!str_label_.empty()) {
+        QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
+                                   QCBOR_TYPE_ANY, &item);
+        dec_->auto_rewind_check();
+    } else {
+        const QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &item);
+        if (e != QCBOR_SUCCESS)
+            throw error(static_cast<errc>(e));
+    }
+#ifndef QCBOR_DISABLE_TAGS
+    if (item.uTags[0] != CBOR_TAG_INVALID16)
+        return true;
+#endif
+    return is_known_tagged_type(static_cast<cbor_type>(item.uDataType));
 }
 
 inline std::optional<uint64_t> item_proxy::tag_number() {
     if (!has_cached_)
         resolve(); // may throw if out of scope
+    if (cached_.tag_count != 0) {
+#ifndef QCBOR_DISABLE_TAGS
+        QCBORItem tmp{};
+        tmp.uDataType = static_cast<uint8_t>(cached_.type);
+        for (unsigned i = 0; i < 4; ++i)
+            tmp.uTags[i] = cached_.uTags[i];
+        const uint64_t t = QCBORDecode_GetNthTag(
+            dec_->raw_ctx(), &tmp,
+            static_cast<uint32_t>(cached_.tag_count - 1));
+        if (t != CBOR_TAG_INVALID64)
+            return std::optional<uint64_t>(t);
+#endif
+    }
     switch (cached_.type) {
     case cbor_type::date_string:            return std::optional<uint64_t>(0);
     case cbor_type::date_epoch:            return std::optional<uint64_t>(1);
@@ -2042,8 +2241,8 @@ inline std::optional<uint64_t> item_proxy::tag_number() {
     case cbor_type::base64url:             return std::optional<uint64_t>(33);
     case cbor_type::base64:                return std::optional<uint64_t>(34);
     case cbor_type::regex:                 return std::optional<uint64_t>(35);
-    case cbor_type::mime:
-    case cbor_type::binary_mime:           return std::optional<uint64_t>(36);
+    case cbor_type::mime:                  return std::optional<uint64_t>(36);
+    case cbor_type::binary_mime:           return std::optional<uint64_t>(257);
     case cbor_type::uuid:                  return std::optional<uint64_t>(37);
     case cbor_type::days_epoch:            return std::optional<uint64_t>(100);
     case cbor_type::days_string:           return std::optional<uint64_t>(1004);
@@ -2113,6 +2312,16 @@ inline decoded_item decoder::convert_item(const QCBORItem& item) {
     di.data_allocated = item.uDataAlloc != 0;
     di.label_allocated = item.uLabelAlloc != 0;
 
+#ifndef QCBOR_DISABLE_TAGS
+    // Preserve raw tag codes (known tags are folded into uDataType).
+    for (uint32_t i = 0; i < QCBOR_MAX_TAGS_PER_ITEM; ++i) {
+        di.uTags[i] = item.uTags[i];
+        if (item.uTags[i] == CBOR_TAG_INVALID16)
+            break;
+        ++di.tag_count;
+    }
+#endif
+
     switch (item.uDataType) {
     case QCBOR_TYPE_INT64:
         di.value.int64_val = item.val.int64;
@@ -2141,6 +2350,7 @@ inline decoded_item decoder::convert_item(const QCBORItem& item) {
             item.val.string.len);
         break;
     case QCBOR_TYPE_BYTE_STRING:
+    case QCBOR_TYPE_BINARY_MIME:
         di.value.bytes = const_byte_span(
             static_cast<const uint8_t*>(item.val.string.ptr),
             item.val.string.len);
@@ -2151,7 +2361,6 @@ inline decoded_item decoder::convert_item(const QCBORItem& item) {
     case QCBOR_TYPE_BASE64:
     case QCBOR_TYPE_REGEX:
     case QCBOR_TYPE_MIME:
-    case QCBOR_TYPE_BINARY_MIME:
     case QCBOR_TYPE_DATE_STRING:
     case QCBOR_TYPE_DAYS_STRING:
         di.value.text = std::string_view(

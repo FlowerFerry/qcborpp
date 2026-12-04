@@ -436,9 +436,21 @@ public:
         if (as_tag) add_tag(36);
         return add_text(data);
     }
+    /** @brief Record a binary UUID (exactly 16 bytes) with optional tag 37. */
     dynamic_encoder& add_binary_uuid(const_byte_span uuid, bool as_tag = true) {
+        if (uuid.size() != 16)
+            throw error(errc::unexpected_type);
         if (as_tag) add_tag(37);
         return add_bytes(uuid);
+    }
+    /** @brief Record a textual UUID (32 hex digits or 8-4-4-4-12) with
+     *         optional tag 37. */
+    dynamic_encoder& add_text_uuid(std::string_view text, bool as_tag = true) {
+        uint8_t bytes[16];
+        if (!parse_uuid_text(text, bytes))
+            throw error(errc::unexpected_type);
+        if (as_tag) add_tag(37);
+        return add_bytes(const_byte_span{bytes, sizeof(bytes)});
     }
 
     // ── encoded insertion ──

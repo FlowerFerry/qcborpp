@@ -269,6 +269,12 @@ struct decoded_item {
     bool    data_allocated     = false;
     /** True if label.* points to allocated memory. */
     bool    label_allocated    = false;
+    /** Raw QCBOR tag codes for extra (unprocessed) tags.  Known tags are
+     *  folded into @ref type; use item_proxy::tag_number() for actual tag
+     *  numbers. */
+    uint16_t uTags[4] = {};
+    /** Number of valid entries in @ref uTags. */
+    uint8_t  tag_count = 0;
 };
 
 } // namespace qcborpp

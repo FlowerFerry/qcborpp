@@ -54,6 +54,7 @@ add_executable(qcborpp_tests
     test_init_list.cpp
     test_decoder_convenience.cpp
     test_decoder_tagged.cpp
+    test_tagged_contract.cpp
     test_coverage_gap4.cpp
     test_wire_format.cpp
     test_numeric_conversion.cpp
@@ -92,6 +93,31 @@ target_include_directories(qcborpp_bench PRIVATE
 )
 
 target_compile_features(qcborpp_bench PRIVATE cxx_std_17)
+
+# ── 4b. QCBOR_DISABLE_TAGS smoke test ──
+add_executable(qcborpp_no_tags_smoke
+    test_no_tags_smoke.cpp
+    "${qcbor_dep_SOURCE_DIR}/src/qcbor_decode.c"
+    "${qcbor_dep_SOURCE_DIR}/src/qcbor_encode.c"
+    "${qcbor_dep_SOURCE_DIR}/src/qcbor_err_to_str.c"
+    "${qcbor_dep_SOURCE_DIR}/src/UsefulBuf.c"
+    "${qcbor_dep_SOURCE_DIR}/src/ieee754.c"
+)
+
+target_include_directories(qcborpp_no_tags_smoke PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+    "${qcbor_dep_SOURCE_DIR}/inc"
+)
+
+target_compile_features(qcborpp_no_tags_smoke PRIVATE cxx_std_17)
+target_compile_definitions(qcborpp_no_tags_smoke PRIVATE QCBOR_DISABLE_TAGS)
+
+if(UNIX)
+    target_link_libraries(qcborpp_no_tags_smoke PRIVATE m)
+endif()
+
+add_test(NAME qcborpp_no_tags_smoke
+         COMMAND $<TARGET_FILE:qcborpp_no_tags_smoke>)
 
 # ── 5. Register tests with CTest (bench excluded by default) ──
 include(Catch)
