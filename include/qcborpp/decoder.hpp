@@ -633,6 +633,13 @@ class item_proxy {
     static double   loose_f64(const decoded_item& di, decoder& dec);
     static bool     is_known_tagged_type(cbor_type t) noexcept;
 
+    struct tag_status {
+        bool has_tag = false;
+        std::optional<uint64_t> number;
+    };
+    static tag_status tag_status_of(const decoded_item& di,
+                                    QCBORDecodeContext* ctx);
+
     // Cached tagged getters use the same tag/type rules as QCBOR's Spiffy
     // decode functions (CheckTagRequirement).
     static bool tag_requirement_ok(const decoded_item& di,
@@ -2184,9 +2191,57 @@ inline bool item_proxy::is_known_tagged_type(cbor_type t) noexcept {
         || v == 36 || (v >= 44 && v <= 49) || (v >= 76 && v <= 78);
 }
 
+inline item_proxy::tag_status
+item_proxy::tag_status_of(const decoded_item& di, QCBORDecodeContext* ctx) {
+    if (di.tag_count != 0) {
+#ifndef QCBOR_DISABLE_TAGS
+        if (ctx != nullptr) {
+            QCBORItem tmp{};
+            tmp.uDataType = static_cast<uint8_t>(di.type);
+            for (unsigned i = 0; i < 4; ++i)
+                tmp.uTags[i] = di.uTags[i];
+            const uint64_t t = QCBORDecode_GetNthTag(
+                ctx, &tmp, static_cast<uint32_t>(di.tag_count - 1));
+            if (t != CBOR_TAG_INVALID64)
+                return {true, std::optional<uint64_t>(t)};
+        }
+#else
+        (void)ctx;
+#endif
+        return {true, std::nullopt};
+    }
+
+    switch (di.type) {
+    case cbor_type::date_string:            return {true, std::optional<uint64_t>(0)};
+    case cbor_type::date_epoch:            return {true, std::optional<uint64_t>(1)};
+    case cbor_type::pos_bignum:            return {true, std::optional<uint64_t>(2)};
+    case cbor_type::neg_bignum:            return {true, std::optional<uint64_t>(3)};
+    case cbor_type::decimal_fraction:
+    case cbor_type::decimal_fraction_pos_bignum:
+    case cbor_type::decimal_fraction_neg_bignum:
+        return {true, std::optional<uint64_t>(4)};
+    case cbor_type::bigfloat:
+    case cbor_type::bigfloat_pos_bignum:
+    case cbor_type::bigfloat_neg_bignum:
+        return {true, std::optional<uint64_t>(5)};
+    case cbor_type::wrapped_cbor:          return {true, std::optional<uint64_t>(24)};
+    case cbor_type::uri:                   return {true, std::optional<uint64_t>(32)};
+    case cbor_type::base64url:             return {true, std::optional<uint64_t>(33)};
+    case cbor_type::base64:                return {true, std::optional<uint64_t>(34)};
+    case cbor_type::regex:                 return {true, std::optional<uint64_t>(35)};
+    case cbor_type::mime:                  return {true, std::optional<uint64_t>(36)};
+    case cbor_type::binary_mime:           return {true, std::optional<uint64_t>(257)};
+    case cbor_type::uuid:                  return {true, std::optional<uint64_t>(37)};
+    case cbor_type::days_epoch:            return {true, std::optional<uint64_t>(100)};
+    case cbor_type::days_string:           return {true, std::optional<uint64_t>(1004)};
+    default:
+        return {is_known_tagged_type(di.type), std::nullopt};
+    }
+}
+
 inline bool item_proxy::is_tag() const {
     if (has_cached_)
-        return is_known_tagged_type(cached_.type) || cached_.tag_count != 0;
+        return tag_status_of(cached_, dec_->raw_ctx()).has_tag;
 
     QCBORItem item{};
     if (is_int_label_) {
@@ -2202,52 +2257,15 @@ inline bool item_proxy::is_tag() const {
         if (e != QCBOR_SUCCESS)
             throw error(static_cast<errc>(e));
     }
-#ifndef QCBOR_DISABLE_TAGS
-    if (item.uTags[0] != CBOR_TAG_INVALID16)
-        return true;
-#endif
-    return is_known_tagged_type(static_cast<cbor_type>(item.uDataType));
+
+    const decoded_item di = decoder::convert_item(item);
+    return tag_status_of(di, dec_->raw_ctx()).has_tag;
 }
 
 inline std::optional<uint64_t> item_proxy::tag_number() {
     if (!has_cached_)
         resolve(); // may throw if out of scope
-    if (cached_.tag_count != 0) {
-#ifndef QCBOR_DISABLE_TAGS
-        QCBORItem tmp{};
-        tmp.uDataType = static_cast<uint8_t>(cached_.type);
-        for (unsigned i = 0; i < 4; ++i)
-            tmp.uTags[i] = cached_.uTags[i];
-        const uint64_t t = QCBORDecode_GetNthTag(
-            dec_->raw_ctx(), &tmp,
-            static_cast<uint32_t>(cached_.tag_count - 1));
-        if (t != CBOR_TAG_INVALID64)
-            return std::optional<uint64_t>(t);
-#endif
-    }
-    switch (cached_.type) {
-    case cbor_type::date_string:            return std::optional<uint64_t>(0);
-    case cbor_type::date_epoch:            return std::optional<uint64_t>(1);
-    case cbor_type::pos_bignum:            return std::optional<uint64_t>(2);
-    case cbor_type::neg_bignum:            return std::optional<uint64_t>(3);
-    case cbor_type::decimal_fraction:
-    case cbor_type::decimal_fraction_pos_bignum:
-    case cbor_type::decimal_fraction_neg_bignum: return std::optional<uint64_t>(4);
-    case cbor_type::bigfloat:
-    case cbor_type::bigfloat_pos_bignum:
-    case cbor_type::bigfloat_neg_bignum:        return std::optional<uint64_t>(5);
-    case cbor_type::wrapped_cbor:          return std::optional<uint64_t>(24);
-    case cbor_type::uri:                   return std::optional<uint64_t>(32);
-    case cbor_type::base64url:             return std::optional<uint64_t>(33);
-    case cbor_type::base64:                return std::optional<uint64_t>(34);
-    case cbor_type::regex:                 return std::optional<uint64_t>(35);
-    case cbor_type::mime:                  return std::optional<uint64_t>(36);
-    case cbor_type::binary_mime:           return std::optional<uint64_t>(257);
-    case cbor_type::uuid:                  return std::optional<uint64_t>(37);
-    case cbor_type::days_epoch:            return std::optional<uint64_t>(100);
-    case cbor_type::days_string:           return std::optional<uint64_t>(1004);
-    default: return std::nullopt;
-    }
+    return tag_status_of(cached_, dec_->raw_ctx()).number;
 }
 
 // ── item_proxy nested key chaining ──
