@@ -896,9 +896,9 @@ decoder dec(const_byte_span data);
 | Method | Description |
 |--------|-------------|
 | **Implicit conversions** | `int64_t`, `uint64_t`, `std::string_view`, `double`, `bool`, `const_byte_span` — loose cross-numeric convert |
-| `get_int64()` / `get_uint64()` | Loose integer getter (accepts int64/uint64/double/float) |
-| `get_double()` | Loose double getter (accepts double/float/int64/uint64) |
-| `as_int64()` / `as_uint64()` | Strict integer getter (exact type match only) |
+| `get_int64()` / `get_uint64()` | Loose integer getter (accepts int64/uint64/double/float; forced C++ cast, no range check) |
+| `get_double()` | Loose double getter (accepts double/float/int64/uint64; precision loss allowed) |
+| `as_int64()` / `as_uint64()` | Strict integer getter (exact decoded type only; 61 on mismatch) |
 | `as_double()` | Strict double getter |
 | `as_string()` | Explicit UTF-8 text getter |
 | `as_bytes()` | Explicit byte string getter |
@@ -921,6 +921,8 @@ decoder dec(const_byte_span data);
 | `is_map()` / `is_array()` / `is_tag()` | Container queries |
 | `operator[](std::string_view)` | Chain into nested map by key |
 | `operator[](int64_t)` | Chain into nested map by integer key |
+
+Float-to-integer conversion in `get_int64()` / `get_uint64()` follows forced-cast semantics: finite in-range values are rounded half away from zero; `NaN` becomes 0; `+/-Inf` and out-of-range values saturate to the target type's bounds. `get_uint64()` wraps negative values that fit in `int64_t` and maps values below `INT64_MIN` to 0.
 
 #### `array_scope` — returned by `dec.array()`
 | Method | Description |

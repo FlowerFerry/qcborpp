@@ -2,9 +2,12 @@
  * tests/test_numeric_conversion.cpp
  *
  * Boundary / edge-case tests for item_proxy numeric conversions.
- * Covers get_int64 / get_uint64 / get_double (loose, cross-type) and
- * as_int64 / as_uint64 / as_double (strict, type-matched) at values that
- * exercise overflow, wrap-around, NaN/Inf, and precision loss.
+ * get_int64 / get_uint64 are loose forced-cast getters: integer conversions
+ * use static_cast and wrap, float conversions use static_cast(llround).
+ * as_int64 / as_uint64 / as_double are strict exact-type getters (61 on a
+ * decoded-type mismatch). Values below exercise overflow, wrap-around,
+ * NaN/Inf and precision loss. Cross-mode (prefetch vs lazy) parity lives in
+ * test_numeric_contract.cpp.
  *
  * Tag: [numeric_convert]
  */
@@ -50,16 +53,17 @@ static const_byte_span encode_float_no_preferred(uint8_t* buf, size_t sz, float 
 
 // ===== get_int64 — boundary =====
 
-TEST_CASE("get_int64: from UINT64_MAX wraps impl-defined", "[numeric_convert]") {
+TEST_CASE("get_int64: from UINT64_MAX forced-casts", "[numeric_convert]") {
     uint8_t buf[128];
     auto data = encode_one(buf, sizeof(buf), "v", UINT64_MAX);
     decoder dec(data);
     {
         auto m = dec.map();
         int64_t v = m["v"].get_int64();
-        // static_cast<int64_t>(UINT64_MAX) is implementation-defined on MSVC: -1
-        // We only assert the call does not crash or throw.
-        CHECK((v == -1 || v == std::numeric_limits<int64_t>::max())); // either typical
+        // Loose contract: static_cast<int64_t>(uint64_t). The result is
+        // implementation-defined but must follow the cast, not QCBOR's
+        // range check.
+        CHECK(v == static_cast<int64_t>(UINT64_MAX));
     }
     REQUIRE_FALSE(dec.finish());
 }
@@ -71,63 +75,58 @@ TEST_CASE("get_uint64: from negative int64 wraps", "[numeric_convert]") {
     {
         auto m = dec.map();
         uint64_t v = m["v"].get_uint64();
-        CHECK(v == UINT64_MAX); // -1 wraps to max
+        // Loose contract: static_cast<uint64_t>(int64_t) wraps.
+        CHECK(v == static_cast<uint64_t>(int64_t(-1)));
     }
     REQUIRE_FALSE(dec.finish());
 }
 
-TEST_CASE("get_int64: from NaN is impl-defined", "[numeric_convert]") {
+TEST_CASE("get_int64: from NaN maps to 0", "[numeric_convert]") {
     uint8_t buf[128];
     double nan = std::numeric_limits<double>::quiet_NaN();
     auto data = encode_one(buf, sizeof(buf), "v", nan);
     decoder dec(data);
     {
         auto m = dec.map();
-        int64_t v = m["v"].get_int64();
-        // llround(NaN) is implementation-defined (MSVC returns LLONG_MIN)
-        // Just verify no throw.
-        (void)v;
+        // Defined edge rule: NaN -> 0.
+        CHECK(m["v"].get_int64() == 0);
     }
     REQUIRE_FALSE(dec.finish());
 }
 
-TEST_CASE("get_int64: from +Inf is impl-defined", "[numeric_convert]") {
+TEST_CASE("get_int64: from +Inf saturates to INT64_MAX", "[numeric_convert]") {
     uint8_t buf[128];
     double inf = std::numeric_limits<double>::infinity();
     auto data = encode_one(buf, sizeof(buf), "v", inf);
     decoder dec(data);
     {
         auto m = dec.map();
-        int64_t v = m["v"].get_int64();
-        // llround(+Inf): MSVC returns LLONG_MAX
-        (void)v;
+        CHECK(m["v"].get_int64() == std::numeric_limits<int64_t>::max());
     }
     REQUIRE_FALSE(dec.finish());
 }
 
-TEST_CASE("get_int64: from -Inf is impl-defined", "[numeric_convert]") {
+TEST_CASE("get_int64: from -Inf saturates to INT64_MIN", "[numeric_convert]") {
     uint8_t buf[128];
     double ninf = -std::numeric_limits<double>::infinity();
     auto data = encode_one(buf, sizeof(buf), "v", ninf);
     decoder dec(data);
     {
         auto m = dec.map();
-        int64_t v = m["v"].get_int64();
-        // llround(-Inf): MSVC returns LLONG_MIN
-        (void)v;
+        CHECK(m["v"].get_int64() == std::numeric_limits<int64_t>::min());
     }
     REQUIRE_FALSE(dec.finish());
 }
 
-TEST_CASE("get_uint64: from negative double wraps or errors", "[numeric_convert]") {
+TEST_CASE("get_uint64: from negative double forced-casts", "[numeric_convert]") {
     uint8_t buf[128];
     auto data = encode_one(buf, sizeof(buf), "v", -3.14);
     decoder dec(data);
     {
         auto m = dec.map();
         uint64_t v = m["v"].get_uint64();
-        // static_cast<uint64_t>(llround(-3.14)) = (uint64_t)(-3) = huge
-        CHECK(v > (UINT64_MAX >> 1)); // definitely wrapped
+        // Loose contract: static_cast<uint64_t>(std::llround(-3.14)).
+        CHECK(v == static_cast<uint64_t>(std::llround(-3.14)));
     }
     REQUIRE_FALSE(dec.finish());
 }
@@ -230,15 +229,20 @@ TEST_CASE("get_double: -Inf round-trips", "[numeric_convert]") {
     REQUIRE_FALSE(dec.finish());
 }
 
-// ===== as_* — strict type rejection =====
+// ===== as_* — strict exact-type rejection =====
 
-TEST_CASE("as_int64: rejects uint64 when value exceeds INT64_MAX (no finish)", "[numeric_convert]") {
+TEST_CASE("as_int64: rejects uint64 (strict exact type, 61)", "[numeric_convert]") {
     uint8_t buf[128];
     // Must be > INT64_MAX so QCBOR encodes as uint64, not normalized to int64
     auto data = encode_one(buf, sizeof(buf), "v", UINT64_MAX);
     decoder dec(data);
     auto m = dec.map();
-    CHECK_THROWS_AS(m["v"].as_int64(), error);
+    try {
+        (void)m["v"].as_int64();
+        FAIL("as_int64 must reject a uint64-typed item");
+    } catch (const error& e) {
+        CHECK(e.code() == errc::unexpected_type);
+    }
 }
 
 TEST_CASE("as_double: accepts double value", "[numeric_convert]") {
@@ -254,13 +258,20 @@ TEST_CASE("as_double: accepts double value", "[numeric_convert]") {
     REQUIRE_FALSE(dec.finish());
 }
 
-TEST_CASE("as_uint64: rejects int64 negative (no finish check)", "[numeric_convert]") {
-    // as_uint64 throws, leaving error in context — finish() would fail
+TEST_CASE("as_uint64: rejects int64 (strict exact type, 61)", "[numeric_convert]") {
+    // Exact-type getter: an int64-typed item is not uint64, even when the
+    // value is non-negative. Negative values are used here to keep the case
+    // in the int64 domain.
     uint8_t buf[128];
     auto data = encode_one(buf, sizeof(buf), "v", int64_t(-5));
     decoder dec(data);
     auto m = dec.map();
-    CHECK_THROWS_AS(m["v"].as_uint64(), error);
+    try {
+        (void)m["v"].as_uint64();
+        FAIL("as_uint64 must reject an int64-typed item");
+    } catch (const error& e) {
+        CHECK(e.code() == errc::unexpected_type);
+    }
 }
 
 // ===== get_or / try_get — boundary silent fallback =====
@@ -289,8 +300,10 @@ TEST_CASE("get_or: type mismatch returns default not via conversion", "[numeric_
 
 // ===== get_uint64 — 0 and max =====
 
-TEST_CASE("get_uint64: from uint64_t 0", "[numeric_convert]") {
+TEST_CASE("get_uint64: from unsigned zero (decoded as INT64)", "[numeric_convert]") {
     uint8_t buf[128];
+    // QCBOR normalizes CBOR major type 0 zero to INT64, so this exercises the
+    // int64 branch of the loose getter.
     auto data = encode_one(buf, sizeof(buf), "v", uint64_t(0));
     decoder dec(data);
     {

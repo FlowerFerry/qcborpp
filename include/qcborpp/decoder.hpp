@@ -20,6 +20,7 @@
 #include <chrono>
 #include <optional>
 #include <cmath>
+#include <limits>
 
 namespace qcborpp {
 
@@ -617,6 +618,18 @@ class item_proxy {
         dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
         dec_->check_err();
     }
+
+    // ── shared forced-cast conversions ──
+    // The prefetch cache and the lazy path both funnel through these, so the
+    // two decode modes cannot drift apart.
+    static int64_t  float_to_i64(double x);
+    static uint64_t float_to_u64(double x);
+    static int64_t  loose_i64(const decoded_item& di, decoder& dec);
+    static uint64_t loose_u64(const decoded_item& di, decoder& dec);
+    static double   loose_f64(const decoded_item& di, decoder& dec);
+
+    // Fetch the item behind a label-only proxy (lazy path) and convert it.
+    decoded_item fetch_item() const;
 
 public:
     // ── implicit conversions ──
@@ -1533,130 +1546,139 @@ inline bool item_proxy::get_or(bool default_val) const noexcept {
     try { return as_bool(); } catch (...) { return default_val; }
 }
 
-// ── loose numeric getters (cross-type convert) ──
+// ── loose numeric getters (forced-cast conversions) ──
 
-inline int64_t item_proxy::get_int64() const {
-    if (has_cached_) {
-        switch (cached_.type) {
-        case cbor_type::int64:  return cached_.value.int64_val;
-        case cbor_type::uint64: return static_cast<int64_t>(cached_.value.uint64_val);
-        case cbor_type::double_v: return static_cast<int64_t>(std::llround(cached_.value.double_val));
-        case cbor_type::float_v:  return static_cast<int64_t>(std::llround(cached_.value.float_val));
-        case cbor_type::none:
-            dec_->ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
-            dec_->check_err();
-            return 0;
-        default:
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
-            return 0;
-        }
+inline int64_t item_proxy::float_to_i64(double x) {
+    if (std::isnan(x)) return 0;
+    if (x >= 9223372036854775808.0)   // 2^63
+        return std::numeric_limits<int64_t>::max();
+    if (x < -9223372036854775808.0)   // -2^63
+        return std::numeric_limits<int64_t>::min();
+    return static_cast<int64_t>(std::llround(x));
+}
+
+inline uint64_t item_proxy::float_to_u64(double x) {
+    if (std::isnan(x)) return 0;
+    if (x >= 18446744073709551616.0)  // 2^64
+        return std::numeric_limits<uint64_t>::max();
+    if (x < -9223372036854775808.0)   // below INT64_MIN
+        return 0;
+    if (x < 0.0)
+        return static_cast<uint64_t>(static_cast<int64_t>(std::llround(x)));
+    return static_cast<uint64_t>(std::round(x));
+}
+
+inline int64_t item_proxy::loose_i64(const decoded_item& di, decoder& dec) {
+    switch (di.type) {
+    case cbor_type::int64:    return di.value.int64_val;
+    case cbor_type::uint64:   return static_cast<int64_t>(di.value.uint64_val);
+    case cbor_type::double_v: return float_to_i64(di.value.double_val);
+    case cbor_type::float_v:  return float_to_i64(static_cast<double>(di.value.float_val));
+    case cbor_type::none:
+        dec.ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
+        dec.check_err();
+        return 0;
+    default:
+        dec.ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec.check_err();
+        return 0;
     }
-    int64_t v = 0;
+}
+
+inline uint64_t item_proxy::loose_u64(const decoded_item& di, decoder& dec) {
+    switch (di.type) {
+    case cbor_type::uint64:   return di.value.uint64_val;
+    case cbor_type::int64:    return static_cast<uint64_t>(di.value.int64_val);
+    case cbor_type::double_v: return float_to_u64(di.value.double_val);
+    case cbor_type::float_v:  return float_to_u64(static_cast<double>(di.value.float_val));
+    case cbor_type::none:
+        dec.ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
+        dec.check_err();
+        return 0;
+    default:
+        dec.ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec.check_err();
+        return 0;
+    }
+}
+
+inline double item_proxy::loose_f64(const decoded_item& di, decoder& dec) {
+    switch (di.type) {
+    case cbor_type::double_v: return di.value.double_val;
+    case cbor_type::float_v:  return static_cast<double>(di.value.float_val);
+    case cbor_type::int64:    return static_cast<double>(di.value.int64_val);
+    case cbor_type::uint64:   return static_cast<double>(di.value.uint64_val);
+    case cbor_type::none:
+        dec.ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
+        dec.check_err();
+        return 0.0;
+    default:
+        dec.ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec.check_err();
+        return 0.0;
+    }
+}
+
+inline decoded_item item_proxy::fetch_item() const {
+    // A context already in error must not consume another item; this mirrors
+    // the entry check of the QCBOR Convert* functions this replaced.
+    if (dec_->ctx_.uLastError != QCBOR_SUCCESS) {
+        dec_->auto_rewind_check();   // throws
+        return {};
+    }
+
+    QCBORItem item{};
     if (is_int_label_) {
-        QCBORDecode_GetInt64ConvertInMapN(dec_->raw_ctx(), int_label_,
-            QCBOR_CONVERT_TYPE_XINT64 | QCBOR_CONVERT_TYPE_FLOAT, &v);
+        QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
+                                  QCBOR_TYPE_ANY, &item);
     } else if (!str_label_.empty()) {
-        QCBORDecode_GetInt64ConvertInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
-            QCBOR_CONVERT_TYPE_XINT64 | QCBOR_CONVERT_TYPE_FLOAT, &v);
+        QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
+                                   QCBOR_TYPE_ANY, &item);
     } else {
-        QCBORDecode_GetInt64Convert(dec_->raw_ctx(),
-            QCBOR_CONVERT_TYPE_XINT64 | QCBOR_CONVERT_TYPE_FLOAT, &v);
+        QCBORError e = QCBORDecode_GetNext(dec_->raw_ctx(), &item);
+        if (e != QCBOR_SUCCESS)
+            dec_->ctx_.uLastError = static_cast<uint8_t>(e);
     }
     dec_->auto_rewind_check();
-    return v;
+    return decoder::convert_item(item);
+}
+
+inline int64_t item_proxy::get_int64() const {
+    if (has_cached_)
+        return loose_i64(cached_, *dec_);
+    return loose_i64(fetch_item(), *dec_);
 }
 
 inline uint64_t item_proxy::get_uint64() const {
-    if (has_cached_) {
-        switch (cached_.type) {
-        case cbor_type::uint64: return cached_.value.uint64_val;
-        case cbor_type::int64:  return static_cast<uint64_t>(cached_.value.int64_val);
-        case cbor_type::double_v: return static_cast<uint64_t>(std::llround(cached_.value.double_val));
-        case cbor_type::float_v:  return static_cast<uint64_t>(std::llround(cached_.value.float_val));
-        case cbor_type::none:
-            dec_->ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
-            dec_->check_err();
-            return 0;
-        default:
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
-            return 0;
-        }
-    }
-    uint64_t v = 0;
-    if (is_int_label_) {
-        QCBORDecode_GetUInt64ConvertInMapN(dec_->raw_ctx(), int_label_,
-            QCBOR_CONVERT_TYPE_XINT64, &v);
-    } else if (!str_label_.empty()) {
-        QCBORDecode_GetUInt64ConvertInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
-            QCBOR_CONVERT_TYPE_XINT64, &v);
-    } else {
-        QCBORDecode_GetUInt64Convert(dec_->raw_ctx(),
-            QCBOR_CONVERT_TYPE_XINT64, &v);
-    }
-    dec_->auto_rewind_check();
-    return v;
+    if (has_cached_)
+        return loose_u64(cached_, *dec_);
+    return loose_u64(fetch_item(), *dec_);
 }
 
 inline double item_proxy::get_double() const {
-    if (has_cached_) {
-        switch (cached_.type) {
-        case cbor_type::double_v: return cached_.value.double_val;
-        case cbor_type::float_v:  return static_cast<double>(cached_.value.float_val);
-        case cbor_type::int64:    return static_cast<double>(cached_.value.int64_val);
-        case cbor_type::uint64:   return static_cast<double>(cached_.value.uint64_val);
-        case cbor_type::none:
-            dec_->ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
-            dec_->check_err();
-            return 0;
-        default:
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
-            return 0.0;
-        }
-    }
-    double v = 0.0;
-    if (is_int_label_) {
-        QCBORDecode_GetDoubleConvertInMapN(dec_->raw_ctx(), int_label_,
-            QCBOR_CONVERT_TYPE_XINT64 | QCBOR_CONVERT_TYPE_FLOAT, &v);
-    } else if (!str_label_.empty()) {
-        QCBORDecode_GetDoubleConvertInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
-            QCBOR_CONVERT_TYPE_XINT64 | QCBOR_CONVERT_TYPE_FLOAT, &v);
-    } else {
-        QCBORDecode_GetDoubleConvert(dec_->raw_ctx(),
-            QCBOR_CONVERT_TYPE_XINT64 | QCBOR_CONVERT_TYPE_FLOAT, &v);
-    }
-    dec_->auto_rewind_check();
-    return v;
+    if (has_cached_)
+        return loose_f64(cached_, *dec_);
+    return loose_f64(fetch_item(), *dec_);
 }
 
 inline int64_t item_proxy::as_int64() const {
     if (has_cached_) { check_cache_type(cbor_type::int64); return cached_.value.int64_val; }
-    int64_t v = 0;
-    if (is_int_label_) {
-        QCBORDecode_GetInt64InMapN(dec_->raw_ctx(), int_label_, &v);
-    } else if (!str_label_.empty()) {
-        QCBORDecode_GetInt64InMapSZ(dec_->raw_ctx(), str_label_.c_str(), &v);
-    } else {
-        QCBORDecode_GetInt64(dec_->raw_ctx(), &v);
+    const decoded_item di = fetch_item();
+    if (di.type != cbor_type::int64) {
+        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec_->check_err();
     }
-    dec_->auto_rewind_check();
-    return v;
+    return di.value.int64_val;
 }
 
 inline uint64_t item_proxy::as_uint64() const {
     if (has_cached_) { check_cache_type(cbor_type::uint64); return cached_.value.uint64_val; }
-    uint64_t v = 0;
-    if (is_int_label_) {
-        QCBORDecode_GetUInt64InMapN(dec_->raw_ctx(), int_label_, &v);
-    } else if (!str_label_.empty()) {
-        QCBORDecode_GetUInt64InMapSZ(dec_->raw_ctx(), str_label_.c_str(), &v);
-    } else {
-        QCBORDecode_GetUInt64(dec_->raw_ctx(), &v);
+    const decoded_item di = fetch_item();
+    if (di.type != cbor_type::uint64) {
+        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec_->check_err();
     }
-    dec_->auto_rewind_check();
-    return v;
+    return di.value.uint64_val;
 }
 
 inline std::string_view item_proxy::as_string() const {
@@ -1689,16 +1711,12 @@ inline const_byte_span item_proxy::as_bytes() const {
 
 inline double item_proxy::as_double() const {
     if (has_cached_) { check_cache_type(cbor_type::double_v); return cached_.value.double_val; }
-    double v = 0.0;
-    if (is_int_label_) {
-        QCBORDecode_GetDoubleInMapN(dec_->raw_ctx(), int_label_, &v);
-    } else if (!str_label_.empty()) {
-        QCBORDecode_GetDoubleInMapSZ(dec_->raw_ctx(), str_label_.c_str(), &v);
-    } else {
-        QCBORDecode_GetDouble(dec_->raw_ctx(), &v);
+    const decoded_item di = fetch_item();
+    if (di.type != cbor_type::double_v) {
+        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
+        dec_->check_err();
     }
-    dec_->auto_rewind_check();
-    return v;
+    return di.value.double_val;
 }
 
 inline bool item_proxy::as_bool() const {

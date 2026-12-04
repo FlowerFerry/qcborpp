@@ -390,18 +390,20 @@ TEST_CASE("convenience: try_get(map) -- type mismatch returns nullopt", "[conven
 
 // ===== get_* — cross-numeric convert =====
 
-TEST_CASE("convenience: get_int64 -- converts uint64", "[convenience]") {
+TEST_CASE("convenience: get_int64 -- forced-casts uint64 and double", "[convenience]") {
     uint8_t buf[128];
     encoder enc(byte_span{buf, sizeof(buf)});
     {
         auto m = enc.map();
-        m["uval"] = uint64_t(42);
+        // UINT64_MAX is decoded as UINT64; uint64_t(42) would be normalized
+        // to INT64 and would not exercise the uint64 branch.
+        m["uval"] = UINT64_MAX;
         m["dval"] = 3.14;
     }
     decoder dec(enc.finish());
     {
         auto m = dec.map();
-        CHECK(m["uval"].get_int64() == 42);
+        CHECK(m["uval"].get_int64() == static_cast<int64_t>(UINT64_MAX));
         CHECK(m["dval"].get_int64() == 3);  // llround(3.14) = 3
     }
     REQUIRE_FALSE(dec.finish());
@@ -448,7 +450,7 @@ TEST_CASE("convenience: get_double -- converts int64 and uint64", "[convenience]
     REQUIRE_FALSE(dec.finish());
 }
 
-TEST_CASE("convenience: as_int64 -- still strict rejects uint64", "[convenience]") {
+TEST_CASE("convenience: as_int64 -- strict rejects uint64 (61)", "[convenience]") {
     uint8_t buf[128];
     encoder enc(byte_span{buf, sizeof(buf)});
     {
@@ -458,12 +460,17 @@ TEST_CASE("convenience: as_int64 -- still strict rejects uint64", "[convenience]
     decoder dec(enc.finish());
     auto m = dec.map();
 
-    CHECK_THROWS_AS(m["uval"].as_int64(), error);
+    try {
+        (void)m["uval"].as_int64();
+        FAIL("as_int64 must reject a uint64-typed item");
+    } catch (const error& e) {
+        CHECK(e.code() == errc::unexpected_type);
+    }
 }
 
 // ===== get_or — cross-numeric convert =====
 
-TEST_CASE("convenience: get_or int64 -- converts uint64", "[convenience]") {
+TEST_CASE("convenience: get_or int64 -- converts non-negative integer", "[convenience]") {
     uint8_t buf[128];
     encoder enc(byte_span{buf, sizeof(buf)});
     { auto m = enc.map(); m["val"] = uint64_t(77); }
