@@ -248,7 +248,8 @@ TEST_CASE("decoder-tagged: auto_rewind default keeps lookups independent", "[tag
     CHECK(m["b"].get_or(0) == 2);
 }
 
-TEST_CASE("decoder-tagged: auto_rewind off error poison", "[tagged]") {
+TEST_CASE("decoder-tagged: auto_rewind off recoverable lookup does not poison",
+          "[tagged]") {
     dynamic_encoder enc;
     {
         auto m = enc.map();
@@ -264,9 +265,10 @@ TEST_CASE("decoder-tagged: auto_rewind off error poison", "[tagged]") {
     CHECK(m["a"].get_or(0) == 1);
     CHECK(m["b"].get_or(0) == 2);
 
-    // Failed lookup leaves uLastError non-zero — poisons next lookups
+    // A missing key is a recoverable lookup: clear it so it does not poison
+    // the next lookup even when auto rewind is off.
     CHECK(m["zzz"].get_or(-1) == -1);
-    CHECK(m["a"].get_or(-2) == -2);  // would be 1 with auto_rewind=true
+    CHECK(m["a"].get_or(-2) == 1);
 }
 
 TEST_CASE("decoder-tagged: auto_rewind after failed as_map", "[tagged]") {

@@ -55,6 +55,7 @@ add_executable(qcborpp_tests
     test_decoder_convenience.cpp
     test_decoder_tagged.cpp
     test_tagged_contract.cpp
+    test_recoverable_errors.cpp
     test_coverage_gap4.cpp
     test_wire_format.cpp
     test_numeric_conversion.cpp

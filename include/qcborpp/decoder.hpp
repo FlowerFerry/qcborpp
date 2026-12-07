@@ -60,17 +60,38 @@ class decoder {
             throw error(static_cast<errc>(e));
     }
 
+    void clear_error() noexcept { ctx_.uLastError = QCBOR_SUCCESS; }
+
+    [[noreturn]] void raise_type_error() {
+        if (ctx_.uLastError != QCBOR_SUCCESS)
+            check_err();
+        throw error(errc::unexpected_type);
+    }
+
+    [[noreturn]] void raise_label_not_found() {
+        if (ctx_.uLastError != QCBOR_SUCCESS)
+            check_err();
+        throw error(errc::label_not_found);
+    }
+
     // Rewind the bounded map cursor after a Spiffy lookup, then check errors.
-    // On force_prefetch(false), Spiffy InMapSZ/InMapN calls consume the bounded
-    // map cursor; without a rewind the next lookup may fail even for valid keys.
-    // Exceptions are still thrown on error — the rewind happens regardless
-    // so that get_or/try_get catch blocks inherit a clean decoder state.
+    // Recoverable lookup errors (missing key / type mismatch) are rewound so
+    // the next lookup works; hard decode errors are left in uLastError so
+    // finish() and error_state() still report them.
     void auto_rewind_check() {
-        uint8_t err = ctx_.uLastError;
-        if (map_auto_rewind_ && map_depth_ > 0)
-            QCBORDecode_Rewind(&ctx_);
-        if (err != QCBOR_SUCCESS)
+        const uint8_t err = ctx_.uLastError;
+        if (err == QCBOR_SUCCESS) {
+            if (map_auto_rewind_ && map_depth_ > 0)
+                QCBORDecode_Rewind(&ctx_);
+            return;
+        }
+        if (err == QCBOR_ERR_LABEL_NOT_FOUND ||
+            err == QCBOR_ERR_UNEXPECTED_TYPE) {
+            if (map_auto_rewind_ && map_depth_ > 0)
+                QCBORDecode_Rewind(&ctx_);
             throw error(static_cast<errc>(err));
+        }
+        throw error(static_cast<errc>(err));
     }
 
     void enter_map() {
@@ -458,13 +479,13 @@ public:
     template<typename T>
     T get_or(int64_t key, T def) const;
 
-    /** @copydoc try_get(std::string_view) const noexcept */
+    /** @copydoc try_get(std::string_view) const */
     template<typename T>
-    std::optional<T> try_get(std::string_view key) const noexcept;
+    std::optional<T> try_get(std::string_view key) const;
 
-    /** @copydoc try_get(std::string_view) const noexcept */
+    /** @copydoc try_get(std::string_view) const */
     template<typename T>
-    std::optional<T> try_get(int64_t key) const noexcept;
+    std::optional<T> try_get(int64_t key) const;
 
     /**
      * @brief  Check whether a key exists in this map.
@@ -613,14 +634,19 @@ class item_proxy {
         // Sentry: has_cached_+type=none means the key was confirmed
         // absent in a prefetched map rather than a genuine type error.
         if (cached_.type == cbor_type::none) {
-            dec_->ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
-            dec_->check_err();
+            dec_->raise_label_not_found();
         }
         // bool special case: both true_v and false_v are valid
         if (expected == cbor_type::true_v && cached_.type == cbor_type::false_v) return;
         if (expected == cbor_type::false_v && cached_.type == cbor_type::true_v) return;
-        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec_->check_err();
+        dec_->raise_type_error();
+    }
+
+    // Tagged getters bypass check_cache_type, so handle the missing-key
+    // sentinel explicitly before tag/type checks.
+    void check_cached_present() const {
+        if (has_cached_ && cached_.type == cbor_type::none)
+            dec_->raise_label_not_found();
     }
 
     // ── shared saturating conversions ──
@@ -704,33 +730,36 @@ public:
      * @brief  Extract the item as int64_t, returning a default if the key
      *         is not found or the value is the wrong type.
      *
+     * Other decode errors (truncated input, bad break, unrecoverable tag
+     * content, ...) propagate as qcborpp::error.
+     *
      * @param default_val  Returned when the key is absent or type mismatches.
      * @return The int64_t value or default_val.
      */
-    int64_t get_or(int64_t default_val) const noexcept;
+    int64_t get_or(int64_t default_val) const;
 
     /**
      * @brief  Extract the item as uint64_t with default fallback.
      */
-    uint64_t get_or(uint64_t default_val) const noexcept;
+    uint64_t get_or(uint64_t default_val) const;
 
     /**
      * @brief  Extract the item as a string_view with default fallback.
      */
-    std::string_view get_or(std::string_view default_val) const noexcept;
+    std::string_view get_or(std::string_view default_val) const;
 
     /**
      * @brief  Extract the item as double with default fallback.
      */
-    double get_or(double default_val) const noexcept;
+    double get_or(double default_val) const;
 
     /**
      * @brief  Extract the item as bool with default fallback.
      */
-    bool get_or(bool default_val) const noexcept;
+    bool get_or(bool default_val) const;
 
     /** @brief Convenience overload for int literals — forwards to int64_t. */
-    int64_t get_or(int default_val) const noexcept { return get_or(static_cast<int64_t>(default_val)); }
+    int64_t get_or(int default_val) const { return get_or(static_cast<int64_t>(default_val)); }
 
     // ── try_get — std::optional access ──
 
@@ -738,21 +767,28 @@ public:
      * @brief  Try to extract the value as T. Returns std::nullopt if the
      *         key was not found or the type does not match.
      *
-     * Uses get_or semantics: catches error thrown when key is absent or
-     * type is wrong. Distinct from get_or() because std::nullopt cleanly
-     * separates "no value" from a legitimate default (e.g. zero).
+     * Other decode errors (truncated input, bad break, unrecoverable tag
+     * content, ...) propagate as qcborpp::error. Distinct from get_or()
+     * because std::nullopt cleanly separates "no value" from a legitimate
+     * default (e.g. zero).
      */
     template<typename T>
-    std::optional<T> try_get() const noexcept {
+    std::optional<T> try_get() const {
         // Sentinel: key absent in prefetched map — return nullopt
-        // without throwing, keeping decoder error state clean.
-        // Two-step conversion sidesteps MSVC /LTCG terminate-on-noexcept.
+        // without touching the decoder.
         if (has_cached_ && cached_.type == cbor_type::none)
             return std::nullopt;
         try {
             T v = static_cast<const item_proxy&>(*this);
             return std::optional<T>(std::move(v));
-        } catch (...) { return std::nullopt; }
+        } catch (const error& e) {
+            if (e.code() == errc::label_not_found ||
+                e.code() == errc::unexpected_type) {
+                dec_->clear_error();
+                return std::nullopt;
+            }
+            throw;
+        }
     }
 
     // ── explicit getters ──
@@ -1540,31 +1576,71 @@ inline item_proxy::operator const_byte_span() const { return as_bytes(); }
 
 // ── get_or safe access ──
 
-inline int64_t item_proxy::get_or(int64_t default_val) const noexcept {
+inline int64_t item_proxy::get_or(int64_t default_val) const {
     // Sentinel: key absent in prefetched map — skip throw to keep
     // decoder error state clean for subsequent finish() checks.
     if (has_cached_ && cached_.type == cbor_type::none) return default_val;
-    try { return get_int64(); } catch (...) { return default_val; }
+    try { return get_int64(); }
+    catch (const error& e) {
+        if (e.code() == errc::label_not_found ||
+            e.code() == errc::unexpected_type) {
+            dec_->clear_error();
+            return default_val;
+        }
+        throw;
+    }
 }
 
-inline uint64_t item_proxy::get_or(uint64_t default_val) const noexcept {
+inline uint64_t item_proxy::get_or(uint64_t default_val) const {
     if (has_cached_ && cached_.type == cbor_type::none) return default_val;
-    try { return get_uint64(); } catch (...) { return default_val; }
+    try { return get_uint64(); }
+    catch (const error& e) {
+        if (e.code() == errc::label_not_found ||
+            e.code() == errc::unexpected_type) {
+            dec_->clear_error();
+            return default_val;
+        }
+        throw;
+    }
 }
 
-inline std::string_view item_proxy::get_or(std::string_view default_val) const noexcept {
+inline std::string_view item_proxy::get_or(std::string_view default_val) const {
     if (has_cached_ && cached_.type == cbor_type::none) return default_val;
-    try { return as_string(); } catch (...) { return default_val; }
+    try { return as_string(); }
+    catch (const error& e) {
+        if (e.code() == errc::label_not_found ||
+            e.code() == errc::unexpected_type) {
+            dec_->clear_error();
+            return default_val;
+        }
+        throw;
+    }
 }
 
-inline double item_proxy::get_or(double default_val) const noexcept {
+inline double item_proxy::get_or(double default_val) const {
     if (has_cached_ && cached_.type == cbor_type::none) return default_val;
-    try { return get_double(); } catch (...) { return default_val; }
+    try { return get_double(); }
+    catch (const error& e) {
+        if (e.code() == errc::label_not_found ||
+            e.code() == errc::unexpected_type) {
+            dec_->clear_error();
+            return default_val;
+        }
+        throw;
+    }
 }
 
-inline bool item_proxy::get_or(bool default_val) const noexcept {
+inline bool item_proxy::get_or(bool default_val) const {
     if (has_cached_ && cached_.type == cbor_type::none) return default_val;
-    try { return as_bool(); } catch (...) { return default_val; }
+    try { return as_bool(); }
+    catch (const error& e) {
+        if (e.code() == errc::label_not_found ||
+            e.code() == errc::unexpected_type) {
+            dec_->clear_error();
+            return default_val;
+        }
+        throw;
+    }
 }
 
 // ── loose numeric getters (saturating conversions) ──
@@ -1600,12 +1676,10 @@ inline int64_t item_proxy::loose_i64(const decoded_item& di, decoder& dec) {
     case cbor_type::double_v: return float_to_i64(di.value.double_val);
     case cbor_type::float_v:  return float_to_i64(static_cast<double>(di.value.float_val));
     case cbor_type::none:
-        dec.ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
-        dec.check_err();
+        dec.raise_label_not_found();
         return 0;
     default:
-        dec.ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec.check_err();
+        dec.raise_type_error();
         return 0;
     }
 }
@@ -1617,12 +1691,10 @@ inline uint64_t item_proxy::loose_u64(const decoded_item& di, decoder& dec) {
     case cbor_type::double_v: return float_to_u64(di.value.double_val);
     case cbor_type::float_v:  return float_to_u64(static_cast<double>(di.value.float_val));
     case cbor_type::none:
-        dec.ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
-        dec.check_err();
+        dec.raise_label_not_found();
         return 0;
     default:
-        dec.ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec.check_err();
+        dec.raise_type_error();
         return 0;
     }
 }
@@ -1634,12 +1706,10 @@ inline double item_proxy::loose_f64(const decoded_item& di, decoder& dec) {
     case cbor_type::int64:    return static_cast<double>(di.value.int64_val);
     case cbor_type::uint64:   return static_cast<double>(di.value.uint64_val);
     case cbor_type::none:
-        dec.ctx_.uLastError = QCBOR_ERR_LABEL_NOT_FOUND;
-        dec.check_err();
+        dec.raise_label_not_found();
         return 0.0;
     default:
-        dec.ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec.check_err();
+        dec.raise_type_error();
         return 0.0;
     }
 }
@@ -1690,8 +1760,7 @@ inline int64_t item_proxy::as_int64() const {
     if (has_cached_) { check_cache_type(cbor_type::int64); return cached_.value.int64_val; }
     const decoded_item di = fetch_item();
     if (di.type != cbor_type::int64) {
-        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec_->check_err();
+        dec_->raise_type_error();
     }
     return di.value.int64_val;
 }
@@ -1700,8 +1769,7 @@ inline uint64_t item_proxy::as_uint64() const {
     if (has_cached_) { check_cache_type(cbor_type::uint64); return cached_.value.uint64_val; }
     const decoded_item di = fetch_item();
     if (di.type != cbor_type::uint64) {
-        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec_->check_err();
+        dec_->raise_type_error();
     }
     return di.value.uint64_val;
 }
@@ -1738,8 +1806,7 @@ inline double item_proxy::as_double() const {
     if (has_cached_) { check_cache_type(cbor_type::double_v); return cached_.value.double_val; }
     const decoded_item di = fetch_item();
     if (di.type != cbor_type::double_v) {
-        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec_->check_err();
+        dec_->raise_type_error();
     }
     return di.value.double_val;
 }
@@ -1857,8 +1924,7 @@ inline int64_t item_proxy::cached_epoch_value(
     case cbor_type::float_v:
         return epoch_from_double(static_cast<double>(di.value.float_val), dec);
     default:
-        dec.ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec.check_err();
+        dec.raise_type_error();
         return 0;
     }
 }
@@ -1866,10 +1932,10 @@ inline int64_t item_proxy::cached_epoch_value(
 #define QCBORPP_TAGGED_SZ_GETTER(fn_name, spiffy_fn, cached_type) \
 inline std::string_view item_proxy::fn_name(tag_requirement tag_req) const { \
     if (has_cached_) { \
+        check_cached_present(); \
         if (!tag_requirement_ok(cached_, {cached_type}, \
                                 {cbor_type::text_string}, tag_req)) { \
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE; \
-            dec_->check_err(); \
+            dec_->raise_type_error(); \
             return {}; \
         } \
         return cached_.value.text; \
@@ -1906,10 +1972,10 @@ QCBORPP_TAGGED_SZ_GETTER(as_regex,       QCBORDecode_GetRegex,
 #define QCBORPP_TAGGED_INT_GETTER(fn_name, spiffy_fn, cached_type, ...) \
 inline int64_t item_proxy::fn_name(tag_requirement tag_req) const { \
     if (has_cached_) { \
+        check_cached_present(); \
         if (!tag_requirement_ok(cached_, {cached_type}, \
                                 {__VA_ARGS__}, tag_req)) { \
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE; \
-            dec_->check_err(); \
+            dec_->raise_type_error(); \
             return 0; \
         } \
         return cached_epoch_value(cached_, *dec_); \
@@ -1954,17 +2020,16 @@ inline const_byte_span item_proxy::as_bignum() const {
     // Array path next() consumes via VGetNext and caches; map path
     // via InMapN/InMapSZ falls through to Spiffy.
     if (has_cached_) {
+        check_cached_present();
         // as_bignum has no tag_req parameter: it is always must_be_tag with
         // no additional tags allowed, matching QCBORDecode_GetBignum.
         if (cached_.tag_count != 0) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
             return {};
         }
         if (cached_.type != cbor_type::pos_bignum &&
             cached_.type != cbor_type::neg_bignum) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
             return {};
         }
         return cached_.value.bytes;
@@ -1990,27 +2055,30 @@ inline const_byte_span item_proxy::as_bignum() const {
 inline exp_and_mantissa item_proxy::as_decimal_fraction(tag_requirement tag_req) const {
     // Cache fast path — convert_item now caches exp_mantissa.
     if (has_cached_) {
+        check_cached_present();
         const bool allow_extra =
             (static_cast<uint8_t>(tag_req) &
              static_cast<uint8_t>(tag_requirement::allow_additional)) != 0;
         if (!allow_extra && cached_.tag_count != 0) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
             return exp_and_mantissa{0, 0};
         }
         if (cached_.type != cbor_type::decimal_fraction &&
             cached_.type != cbor_type::decimal_fraction_pos_bignum &&
             cached_.type != cbor_type::decimal_fraction_neg_bignum) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
         }
         // These cbor_types are always tagged — must_not_be_tag is an error.
         if (tag_req == tag_requirement::must_not_be_tag) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
         }
         return cached_.value.exp_mantissa;
     }
+    // QCBOR's decimal-fraction path can report a missing label as
+    // UNEXPECTED_TYPE (61); probe the label first so it stays
+    // LABEL_NOT_FOUND (68) like the other lazy getters.
+    if (is_int_label_ || !str_label_.empty())
+        (void)type();
     // Map-path fallback: use QCBOR Spiffy.
     int64_t mantissa = 0, exponent = 0;
     if (is_int_label_) {
@@ -2030,23 +2098,21 @@ inline exp_and_mantissa item_proxy::as_decimal_fraction(tag_requirement tag_req)
 inline exp_and_mantissa item_proxy::as_bigfloat(tag_requirement tag_req) const {
     // Cache fast path — convert_item now caches exp_mantissa.
     if (has_cached_) {
+        check_cached_present();
         const bool allow_extra =
             (static_cast<uint8_t>(tag_req) &
              static_cast<uint8_t>(tag_requirement::allow_additional)) != 0;
         if (!allow_extra && cached_.tag_count != 0) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
             return exp_and_mantissa{0, 0};
         }
         if (cached_.type != cbor_type::bigfloat &&
             cached_.type != cbor_type::bigfloat_pos_bignum &&
             cached_.type != cbor_type::bigfloat_neg_bignum) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
         }
         if (tag_req == tag_requirement::must_not_be_tag) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
         }
         return cached_.value.exp_mantissa;
     }
@@ -2068,6 +2134,7 @@ inline exp_and_mantissa item_proxy::as_bigfloat(tag_requirement tag_req) const {
 
 inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requirement tag_req) const {
     if (has_cached_) {
+        check_cached_present();
         // QCBOR tries the text tag spec first, then the binary tag spec.
         if (tag_requirement_ok(cached_, {cbor_type::mime},
                                {cbor_type::text_string}, tag_req)) {
@@ -2083,8 +2150,7 @@ inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requiremen
                                    reinterpret_cast<const char*>(b.data()),
                                    b.size());
         }
-        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec_->check_err();
+        dec_->raise_type_error();
         return {};
     }
     UsefulBufC result{nullptr, 0};
@@ -2103,15 +2169,14 @@ inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requiremen
 
 inline const_byte_span item_proxy::as_uuid(tag_requirement tag_req) const {
     if (has_cached_) {
+        check_cached_present();
         if (!tag_requirement_ok(cached_, {cbor_type::uuid},
                                 {cbor_type::byte_string}, tag_req)) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
             return {};
         }
         if (cached_.value.bytes.size() != 16) {
-            dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-            dec_->check_err();
+            dec_->raise_type_error();
             return {};
         }
         return cached_.value.bytes;
@@ -2126,8 +2191,7 @@ inline const_byte_span item_proxy::as_uuid(tag_requirement tag_req) const {
     }
     dec_->auto_rewind_check();
     if (result.len != 16) {
-        dec_->ctx_.uLastError = QCBOR_ERR_UNEXPECTED_TYPE;
-        dec_->check_err();
+        dec_->raise_type_error();
         return {};
     }
     return {static_cast<const uint8_t*>(result.ptr), result.len};
@@ -2502,13 +2566,13 @@ inline T map_scope::get_or(int64_t key, T def) const {
 }
 
 template<typename T>
-inline std::optional<T> map_scope::try_get(std::string_view key) const noexcept {
+inline std::optional<T> map_scope::try_get(std::string_view key) const {
     auto& self = const_cast<map_scope&>(*this);
     return self[key].template try_get<T>();
 }
 
 template<typename T>
-inline std::optional<T> map_scope::try_get(int64_t key) const noexcept {
+inline std::optional<T> map_scope::try_get(int64_t key) const {
     auto& self = const_cast<map_scope&>(*this);
     return self[key].template try_get<T>();
 }

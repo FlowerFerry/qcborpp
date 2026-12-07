@@ -527,14 +527,19 @@ auto v = int64_t{m["key1"]};               // scans on first access
 
 ### Safe Decode: get_or, contains, size, for_each
 
-Convenience methods that eliminate try/catch boilerplate and make decode code safer
-and more readable.
+Convenience methods that reduce try/catch boilerplate for the common missing-key
+and type-mismatch cases. Hard decode errors still throw.
 
 > **Auto-prefetch behavior:** When `force_prefetch` is `true` (the default), `dec.map()` and `as_map()`
 > implicitly call `prefetch()` on entry, caching all map entries for O(1) subsequent lookups.
 > When `false`, no auto-prefetch occurs — use explicit `prefetch()` or let convenience methods
 > (`contains()`, `size()`, `for_each()`) trigger on-demand prefetch. `get_or()` and `try_get()`
 > on `item_proxy` never trigger prefetch; they use QCBOR Spiffy single-key lookup.
+>
+> **Error semantics:** `get_or()` returns the default and `try_get()` returns `std::nullopt`
+> only for a missing key or a type mismatch. Any other decode error (truncated input, bad break,
+> unrecoverable tag content, ...) propagates as `qcborpp::error`. These functions are not `noexcept`.
+> Non-CBOR exceptions such as `std::bad_alloc` are not converted to defaults; they propagate.
 
 **get_or — safe access with default fallback:**
 
