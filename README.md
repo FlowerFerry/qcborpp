@@ -540,6 +540,10 @@ and type-mismatch cases. Hard decode errors still throw.
 > only for a missing key or a type mismatch. Any other decode error (truncated input, bad break,
 > unrecoverable tag content, ...) propagates as `qcborpp::error`. These functions are not `noexcept`.
 > Non-CBOR exceptions such as `std::bad_alloc` are not converted to defaults; they propagate.
+>
+> **Duplicate keys:** a map with duplicate keys is rejected with `duplicate_label` (62).
+> Prefetch detects duplicates for text and integer keys; `contains()`, `size()`, and
+> `for_each()` propagate that error. INT64 and UINT64 labels are kept distinct.
 
 **get_or — safe access with default fallback:**
 

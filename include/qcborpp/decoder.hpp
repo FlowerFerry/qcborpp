@@ -407,7 +407,16 @@ class map_scope {
     std::unordered_map<std::string, decoded_item> cache_;
     /** Prefetch cache: integer label -> decoded_item, populated by prefetch(). */
     std::vector<std::pair<int64_t, decoded_item>> int_cache_;
+    /** Label type (INT64 or UINT64) for each int_cache_ entry. */
+    std::vector<uint8_t> int_label_types_;
     bool prefetched_ = false;
+    /** First QCBOR error seen during prefetch (0 = none). */
+    uint8_t prefetch_error_ = QCBOR_SUCCESS;
+
+    void rethrow_prefetch_error() const {
+        if (prefetch_error_ != QCBOR_SUCCESS)
+            throw error(static_cast<errc>(prefetch_error_));
+    }
 
     explicit map_scope(decoder& d) noexcept : dec_(&d) {}
 
@@ -1348,15 +1357,19 @@ inline map_scope::~map_scope() {
 inline map_scope::map_scope(map_scope&& o) noexcept
     : dec_(o.dec_), exited_(o.exited_), last_label_(std::move(o.last_label_))
     , cache_(std::move(o.cache_)), int_cache_(std::move(o.int_cache_))
-    , prefetched_(o.prefetched_) { o.dec_ = nullptr; }
+    , int_label_types_(std::move(o.int_label_types_))
+    , prefetched_(o.prefetched_), prefetch_error_(o.prefetch_error_)
+    { o.dec_ = nullptr; }
 
 inline map_scope& map_scope::operator=(map_scope&& o) noexcept {
     if (this != &o) {
         if (dec_ && !exited_) { try { dec_->exit_map(); } catch (...) {} }
         dec_ = o.dec_; exited_ = o.exited_; last_label_ = std::move(o.last_label_);
-        cache_      = std::move(o.cache_);
-        int_cache_  = std::move(o.int_cache_);
-        prefetched_ = o.prefetched_;
+        cache_           = std::move(o.cache_);
+        int_cache_       = std::move(o.int_cache_);
+        int_label_types_ = std::move(o.int_label_types_);
+        prefetched_      = o.prefetched_;
+        prefetch_error_  = o.prefetch_error_;
         o.dec_ = nullptr;
     }
     return *this;
@@ -1369,9 +1382,21 @@ inline QCBORError map_scope::prefetch_cb(void* ctx, const QCBORItem* item) {
     if (item->uLabelType == QCBOR_TYPE_TEXT_STRING) {
         std::string label(static_cast<const char*>(item->label.string.ptr),
                           item->label.string.len);
-        self->cache_.emplace(std::move(label), decoder::convert_item(*item));
-    } else if (item->uLabelType == QCBOR_TYPE_INT64 || item->uLabelType == QCBOR_TYPE_UINT64) {
-        self->int_cache_.emplace_back(item->label.int64, decoder::convert_item(*item));
+        auto [it, inserted] = self->cache_.emplace(
+            std::move(label), decoder::convert_item(*item));
+        (void)it;
+        if (!inserted)
+            return QCBOR_ERR_DUPLICATE_LABEL;
+    } else if (item->uLabelType == QCBOR_TYPE_INT64 ||
+               item->uLabelType == QCBOR_TYPE_UINT64) {
+        const int64_t bits = item->label.int64;
+        for (size_t i = 0; i < self->int_cache_.size(); ++i) {
+            if (self->int_label_types_[i] == item->uLabelType &&
+                self->int_cache_[i].first == bits)
+                return QCBOR_ERR_DUPLICATE_LABEL;
+        }
+        self->int_cache_.emplace_back(bits, decoder::convert_item(*item));
+        self->int_label_types_.push_back(item->uLabelType);
     }
     return QCBOR_SUCCESS;
 }
@@ -1388,10 +1413,16 @@ inline void map_scope::prefetch() {
     QCBORItem sentinel{};
     QCBORDecode_GetItemsInMapWithCallback(
         dec_->raw_ctx(), &sentinel, this, prefetch_cb);
-    dec_->check_err();
+    const QCBORError e = QCBORDecode_GetError(dec_->raw_ctx());
+    if (e != QCBOR_SUCCESS) {
+        prefetch_error_ = static_cast<uint8_t>(e);
+        dec_->ctx_.uLastError = static_cast<uint8_t>(e);
+        throw error(static_cast<errc>(e));
+    }
 }
 
 inline item_proxy map_scope::operator[](std::string_view key) {
+    rethrow_prefetch_error();
     last_label_ = std::string(key);
     if (prefetched_) {
         auto it = cache_.find(last_label_);
@@ -1407,10 +1438,12 @@ inline item_proxy map_scope::operator[](std::string_view key) {
 }
 
 inline item_proxy map_scope::operator[](int64_t key) {
+    rethrow_prefetch_error();
     if (prefetched_) {
-        for (auto& [ik, iv] : int_cache_) {
-            if (ik == key)
-                return item_proxy{*dec_, iv, key};
+        for (size_t i = 0; i < int_cache_.size(); ++i) {
+            if (int_label_types_[i] == QCBOR_TYPE_INT64 &&
+                int_cache_[i].first == key)
+                return item_proxy{*dec_, int_cache_[i].second, key};
         }
         // Key confirmed absent in prefetched map: return a sentinel
         // proxy with has_cached_=true, type=none.
@@ -1433,25 +1466,31 @@ inline item_proxy map_scope::operator[](int key) {
 
 inline size_t map_scope::size() {
     if (!prefetched_) prefetch();
+    rethrow_prefetch_error();
     return cache_.size() + int_cache_.size();
 }
 
 inline bool map_scope::contains(std::string_view key) {
     if (!prefetched_) prefetch();
+    rethrow_prefetch_error();
     return cache_.find(std::string(key)) != cache_.end();
 }
 
 inline bool map_scope::contains(int64_t key) {
     if (!prefetched_) prefetch();
-    // Scan int-keyed cache for the requested key.
-    for (auto& entry : int_cache_) {
-        if (entry.first == key) return true;
+    rethrow_prefetch_error();
+    // Scan int-keyed cache; only INT64 labels match the int64 API.
+    for (size_t i = 0; i < int_cache_.size(); ++i) {
+        if (int_label_types_[i] == QCBOR_TYPE_INT64 &&
+            int_cache_[i].first == key)
+            return true;
     }
     return false;
 }
 
 inline std::optional<item_proxy> map_scope::find(std::string_view key) {
     if (!prefetched_) prefetch();
+    rethrow_prefetch_error();
     auto it = cache_.find(std::string(key));
     if (it == cache_.end()) return std::nullopt;
     return item_proxy{*dec_, it->second, std::string(it->first)};
@@ -1459,9 +1498,11 @@ inline std::optional<item_proxy> map_scope::find(std::string_view key) {
 
 inline std::optional<item_proxy> map_scope::find(int64_t key) {
     if (!prefetched_) prefetch();
-    for (auto& entry : int_cache_) {
-        if (entry.first == key)
-            return item_proxy{*dec_, entry.second, entry.first};
+    rethrow_prefetch_error();
+    for (size_t i = 0; i < int_cache_.size(); ++i) {
+        if (int_label_types_[i] == QCBOR_TYPE_INT64 &&
+            int_cache_[i].first == key)
+            return item_proxy{*dec_, int_cache_[i].second, key};
     }
     return std::nullopt;
 }
@@ -1469,6 +1510,7 @@ inline std::optional<item_proxy> map_scope::find(int64_t key) {
 template<typename F>
 inline map_scope& map_scope::for_each(F&& visitor) {
     if (!prefetched_) prefetch();
+    rethrow_prefetch_error();
     // prefetch() stores all string-keyed entries in cache_.
     // Integer-keyed entries are not in the cache.
     for (auto& [key, val] : cache_)
@@ -1479,6 +1521,7 @@ inline map_scope& map_scope::for_each(F&& visitor) {
 template<typename F>
 inline map_scope& map_scope::for_each_int(F&& visitor) {
     if (!prefetched_) prefetch();
+    rethrow_prefetch_error();
     for (auto& entry : int_cache_)
         visitor(entry.first, entry.second);
     return *this;
