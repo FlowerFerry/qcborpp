@@ -23,6 +23,7 @@
 #include <cmath>
 #include <limits>
 #include <initializer_list>
+#include <memory>
 
 namespace qcborpp {
 
@@ -55,6 +56,27 @@ class decoder {
     bool               map_auto_rewind_ = true;
     bool               duplicate_keys_seen_ = false;
     uint8_t            first_byte_ = 0;
+
+    // One entered map level. It exits the map in its destructor, so a chain of
+    // item_proxy temporaries unwinds in reverse order.
+    struct entered_map_token {
+        decoder* dec = nullptr;
+        bool     exited = false;
+
+        explicit entered_map_token(decoder& d) noexcept : dec(&d) {}
+        ~entered_map_token();
+    };
+
+    // A chained proxy owns the levels it entered through this linked segment
+    // chain. The token is declared after parent so it is destroyed first:
+    // child level exits, then the parent segment is released.
+    struct chain_segment {
+        std::shared_ptr<chain_segment>    parent;
+        std::shared_ptr<entered_map_token> token;
+
+        chain_segment(std::shared_ptr<chain_segment> p, decoder& d)
+            : parent(std::move(p)), token(std::make_shared<entered_map_token>(d)) {}
+    };
 
     void check_err() {
         auto e = QCBORDecode_GetError(&ctx_);
@@ -405,6 +427,13 @@ private:
     /** Private helper: convert item_spec vector to QCBORItem array (on stack for perf). */
 };
 
+inline decoder::entered_map_token::~entered_map_token() {
+    if (!dec || exited || dec->finished_ || dec->map_depth_ <= 0)
+        return;
+    exited = true;
+    try { dec->exit_map(); } catch (...) {}
+}
+
 // ============================================================================
 // map_scope -- returned by dec.map() and item_proxy::as_map()
 // ============================================================================
@@ -432,6 +461,8 @@ class map_scope {
     bool prefetched_ = false;
     /** First hard QCBOR error seen during prefetch (0 = none). */
     uint8_t prefetch_error_ = QCBOR_SUCCESS;
+    /** Entered parent levels owned by a chained item_proxy. */
+    std::shared_ptr<decoder::chain_segment> parent_chain_;
 
     void rethrow_prefetch_error() const {
         if (prefetch_error_ != QCBOR_SUCCESS)
@@ -456,6 +487,10 @@ class map_scope {
     }
 
     explicit map_scope(decoder& d) noexcept : dec_(&d) {}
+
+    map_scope(decoder& d,
+              std::shared_ptr<decoder::chain_segment> parent_chain) noexcept
+        : dec_(&d), parent_chain_(std::move(parent_chain)) {}
 
 public:
     ~map_scope();
@@ -656,6 +691,9 @@ class item_proxy {
     int64_t      int_label_    = 0;
     std::string  str_label_;
     decoded_item cached_{};
+    // Entered map levels owned by this chained proxy. Shared with descendants
+    // so intermediate temporaries cannot exit a level still in use.
+    std::shared_ptr<decoder::chain_segment> chain_;
 
     explicit item_proxy(decoder& d) noexcept : dec_(&d) {}
 
@@ -723,6 +761,10 @@ class item_proxy {
 
     // Fetch the item behind a label-only proxy (lazy path) and convert it.
     decoded_item fetch_item() const;
+
+    // Enter this proxy's value as a map and return a child proxy that owns the
+    // entered level until the chain is destroyed.
+    item_proxy enter_child(bool int_subkey, int64_t ikey, std::string_view skey);
 
 public:
     // ── implicit conversions ──
@@ -1284,8 +1326,14 @@ class array_scope {
     decoder* dec_;
     bool     exited_ = false;
     size_t   count_  = 0;
+    /** Entered parent levels owned by a chained item_proxy. */
+    std::shared_ptr<decoder::chain_segment> parent_chain_;
 
     explicit array_scope(decoder& d) noexcept : dec_(&d), count_(d.array_count_) {}
+
+    array_scope(decoder& d,
+                std::shared_ptr<decoder::chain_segment> parent_chain) noexcept
+        : dec_(&d), count_(d.array_count_), parent_chain_(std::move(parent_chain)) {}
 
 public:
     ~array_scope();
@@ -1398,6 +1446,7 @@ inline map_scope::map_scope(map_scope&& o) noexcept
     , duplicate_text_keys_(std::move(o.duplicate_text_keys_))
     , duplicate_int_keys_(std::move(o.duplicate_int_keys_))
     , prefetched_(o.prefetched_), prefetch_error_(o.prefetch_error_)
+    , parent_chain_(std::move(o.parent_chain_))
     { o.dec_ = nullptr; }
 
 inline map_scope& map_scope::operator=(map_scope&& o) noexcept {
@@ -1411,6 +1460,7 @@ inline map_scope& map_scope::operator=(map_scope&& o) noexcept {
         duplicate_int_keys_  = std::move(o.duplicate_int_keys_);
         prefetched_      = o.prefetched_;
         prefetch_error_  = o.prefetch_error_;
+        parent_chain_    = std::move(o.parent_chain_);
         o.dec_ = nullptr;
     }
     return *this;
@@ -1638,12 +1688,15 @@ inline array_scope::~array_scope() {
 }
 
 inline array_scope::array_scope(array_scope&& o) noexcept
-    : dec_(o.dec_), exited_(o.exited_), count_(o.count_) { o.dec_ = nullptr; }
+    : dec_(o.dec_), exited_(o.exited_), count_(o.count_)
+    , parent_chain_(std::move(o.parent_chain_)) { o.dec_ = nullptr; }
 
 inline array_scope& array_scope::operator=(array_scope&& o) noexcept {
     if (this != &o) {
         if (dec_ && !exited_) { try { dec_->exit_array(); } catch (...) {} }
-        dec_ = o.dec_; exited_ = o.exited_; count_ = o.count_; o.dec_ = nullptr;
+        dec_ = o.dec_; exited_ = o.exited_; count_ = o.count_;
+        parent_chain_ = std::move(o.parent_chain_);
+        o.dec_ = nullptr;
     }
     return *this;
 }
@@ -1940,6 +1993,7 @@ inline bool item_proxy::as_bool() const {
 // ── item_proxy sub-structures ──
 
 inline map_scope item_proxy::as_map() {
+    const bool chained = static_cast<bool>(chain_);
     if (is_int_label_) {
         QCBORDecode_EnterMapFromMapN(dec_->raw_ctx(), int_label_);
     } else if (!str_label_.empty()) {
@@ -1949,13 +2003,14 @@ inline map_scope item_proxy::as_map() {
     }
     dec_->auto_rewind_check();
     dec_->map_depth_++;
-    map_scope ms{*dec_};
+    map_scope ms = chained ? map_scope{*dec_, chain_} : map_scope{*dec_};
     if (dec_->force_prefetch_)
         ms.prefetch();
     return ms;
 }
 
 inline array_scope item_proxy::as_array() {
+    const bool chained = static_cast<bool>(chain_);
     if (is_int_label_) {
         QCBORDecode_EnterArrayFromMapN(dec_->raw_ctx(), int_label_);
     } else if (!str_label_.empty()) {
@@ -1965,7 +2020,8 @@ inline array_scope item_proxy::as_array() {
     }
     dec_->auto_rewind_check();
     dec_->array_depth_++;
-    return array_scope{*dec_};
+    array_scope as = chained ? array_scope{*dec_, chain_} : array_scope{*dec_};
+    return as;
 }
 
 // ── item_proxy tagged getters ──
@@ -2446,7 +2502,8 @@ inline std::optional<uint64_t> item_proxy::tag_number() {
 
 // ── item_proxy nested key chaining ──
 
-inline item_proxy item_proxy::operator[](std::string_view subkey) {
+inline item_proxy item_proxy::enter_child(bool int_subkey, int64_t ikey,
+                                          std::string_view skey) {
     if (is_int_label_) {
         QCBORDecode_EnterMapFromMapN(dec_->raw_ctx(), int_label_);
     } else if (!str_label_.empty()) {
@@ -2454,13 +2511,28 @@ inline item_proxy item_proxy::operator[](std::string_view subkey) {
     } else {
         QCBORDecode_EnterMap(dec_->raw_ctx(), nullptr);
     }
-    dec_->auto_rewind_check();
+    QCBORError e = QCBORDecode_GetError(dec_->raw_ctx());
+    if (e != QCBOR_SUCCESS)
+        throw error(static_cast<errc>(e));
+
     dec_->map_depth_++;
-    return item_proxy{*dec_, std::string(subkey), false, 0};
+    auto seg = std::make_shared<decoder::chain_segment>(chain_, *dec_);
+    // If the rewind check throws, seg unwinds the just-entered level.
+    dec_->auto_rewind_check();
+
+    item_proxy p = int_subkey
+        ? item_proxy{*dec_, {}, true, ikey}
+        : item_proxy{*dec_, std::string(skey), false, 0};
+    p.chain_ = std::move(seg);
+    return p;
+}
+
+inline item_proxy item_proxy::operator[](std::string_view subkey) {
+    return enter_child(false, 0, subkey);
 }
 
 inline item_proxy item_proxy::operator[](int64_t subkey) {
-    return item_proxy{*dec_, {}, true, subkey};
+    return enter_child(true, subkey, {});
 }
 
 inline item_proxy item_proxy::operator[](const char* subkey) {

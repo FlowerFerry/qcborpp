@@ -209,6 +209,12 @@ auto ec = dec.finish();
 if (ec) { /* handle error */ }
 ```
 
+`m["meta"]["author"]` enters the nested map and keeps it open until the
+temporary proxy is destroyed. Sibling lookups after the statement are safe,
+and `finish()` is clean once the proxy and its map scope are gone. Do not let
+a chained proxy outlive its decoder. Integer subkeys chain the same way:
+`m["meta"][1]`.
+
 ## Performance Guide
 
 `force_prefetch` (default `true`) controls whether `dec.map()` and `as_map()` automatically traverse the map on entry. When `true`, all entries are cached immediately — subsequent `operator[]` calls are O(1) cache hits. Set to `false` for maps where you only need 1-2 lookups or want explicit control via `prefetch()`.

@@ -61,6 +61,7 @@ add_executable(qcborpp_tests
     test_encoder_dtor_noexcept.cpp
     test_forced_map_validation.cpp
     test_merge_validation.cpp
+    test_chained_lookup_scope.cpp
     test_coverage_gap4.cpp
     test_wire_format.cpp
     test_numeric_conversion.cpp
