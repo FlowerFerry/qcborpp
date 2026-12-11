@@ -558,10 +558,11 @@ class encoder {
         case cbor_ref::kind::map_v: {
             auto* items = ref.list_data();
             auto  count = ref.list_count();
+            detail::validate_forced_map(ref, false);
             open_map();
             for (size_t i = 0; i < count; ++i) {
                 auto& pair = items[i];
-                encode_ref(pair.list_data()[0]);  // key (string)
+                encode_ref(pair.list_data()[0]);  // key (any type)
                 encode_ref(pair.list_data()[1]);  // value
             }
             close_map();
@@ -570,10 +571,11 @@ class encoder {
         case cbor_ref::kind::imap_v: {
             auto* items = ref.list_data();
             auto  count = ref.list_count();
+            detail::validate_forced_map(ref, true);
             open_map();
             for (size_t i = 0; i < count; ++i) {
                 auto& pair = items[i];
-                encode_ref(pair.list_data()[0]);  // key (int)
+                encode_ref(pair.list_data()[0]);  // key (integer)
                 encode_ref(pair.list_data()[1]);  // value
             }
             close_map();

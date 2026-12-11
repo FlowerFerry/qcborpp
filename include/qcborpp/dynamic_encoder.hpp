@@ -193,6 +193,7 @@ private:
         case cbor_ref::kind::map_v: {
             auto* items = ref.list_data();
             auto  count = ref.list_count();
+            detail::validate_forced_map(ref, false);
             open_map();
             for (size_t i = 0; i < count; ++i) {
                 auto& pair = items[i];
@@ -205,6 +206,7 @@ private:
         case cbor_ref::kind::imap_v: {
             auto* items = ref.list_data();
             auto  count = ref.list_count();
+            detail::validate_forced_map(ref, true);
             open_map();
             for (size_t i = 0; i < count; ++i) {
                 auto& pair = items[i];

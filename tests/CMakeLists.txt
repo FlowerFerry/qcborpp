@@ -59,6 +59,7 @@ add_executable(qcborpp_tests
     test_duplicate_keys.cpp
     test_dynamic_long_strings.cpp
     test_encoder_dtor_noexcept.cpp
+    test_forced_map_validation.cpp
     test_coverage_gap4.cpp
     test_wire_format.cpp
     test_numeric_conversion.cpp

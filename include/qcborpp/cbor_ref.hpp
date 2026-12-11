@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "qcborpp/types.hpp"
+#include "qcborpp/error.hpp"
 
 namespace qcborpp {
 
@@ -154,6 +155,43 @@ private:
 // Factory functions -- override inference
 // ............................................................................
 
+namespace detail {
+
+/** True when p is a valid pair for a forced map. */
+inline bool valid_forced_map_pair(const cbor_ref& p, bool int_keys) noexcept {
+    if (p.get_kind() != cbor_ref::kind::list_v || p.list_count() != 2)
+        return false;
+    const cbor_ref* items = p.list_data();
+    const auto key_kind = items[0].get_kind();
+    if (int_keys)
+        return key_kind == cbor_ref::kind::int64_v ||
+               key_kind == cbor_ref::kind::uint64_v;
+    return true; // general map(): any key type is legal CBOR
+}
+
+inline void validate_forced_map(std::initializer_list<cbor_ref> il,
+                                bool int_keys) {
+    for (const auto& p : il) {
+        if (!valid_forced_map_pair(p, int_keys))
+            throw error(errc::unexpected_type,
+                        int_keys
+                            ? "imap() requires 2-element {integer, value} pairs"
+                            : "map() requires 2-element {key, value} pairs");
+    }
+}
+
+inline void validate_forced_map(const cbor_ref& ref, bool int_keys) {
+    for (size_t i = 0; i < ref.list_count(); ++i) {
+        if (!valid_forced_map_pair(ref.list_data()[i], int_keys))
+            throw error(errc::unexpected_type,
+                        int_keys
+                            ? "imap() requires 2-element {integer, value} pairs"
+                            : "map() requires 2-element {key, value} pairs");
+    }
+}
+
+} // namespace detail
+
 /** Force an initializer_list to encode as a CBOR array. */
 inline cbor_ref arr(std::initializer_list<cbor_ref> il) {
     cbor_ref r(il);
@@ -161,8 +199,9 @@ inline cbor_ref arr(std::initializer_list<cbor_ref> il) {
     return r;
 }
 
-/** Force an initializer_list to encode as a CBOR map (string keys). */
+/** Force an initializer_list to encode as a CBOR map (any key type). */
 inline cbor_ref map(std::initializer_list<cbor_ref> il) {
+    detail::validate_forced_map(il, false);
     cbor_ref r(il);
     r.kind_ = cbor_ref::kind::map_v;
     return r;
@@ -170,6 +209,7 @@ inline cbor_ref map(std::initializer_list<cbor_ref> il) {
 
 /** Force an initializer_list to encode as a CBOR map (integer keys). */
 inline cbor_ref imap(std::initializer_list<cbor_ref> il) {
+    detail::validate_forced_map(il, true);
     cbor_ref r(il);
     r.kind_ = cbor_ref::kind::imap_v;
     return r;

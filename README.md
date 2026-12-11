@@ -401,10 +401,13 @@ encoder enc(buf, {
 ```cpp
 encoder enc(buf, {
     {"tags",     arr({"a", "b", "c"})},            // force array
-    {"metadata", map({{"ver", 1}, {"lang", "en"}})}, // force map
+    {"metadata", map({{"ver", 1}, {"lang", "en"}})}, // force map (any key type)
     {"dict",     imap({{1, "first"}, {2, "second"}})},// force int-keyed map
 });
 ```
+
+`map()` accepts any CBOR key type, including mixed string/integer keys.
+`imap()` is the integer-key convenience form and rejects non-integer keys.
 
 **Arrays of objects:**
 
