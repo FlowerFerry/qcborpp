@@ -79,7 +79,7 @@ inline size_t cbor_string_overhead(size_t len) {
     if (len <= 23)       return 1;
     if (len <= 0xFF)     return 2;
     if (len <= 0xFFFF)   return 3;
-    return 5; // uint16_t cap in qcborpp record functions
+    return 5; // 32-bit length header (record format uses uint32_t)
 }
 
 /**
@@ -92,7 +92,7 @@ inline size_t cbor_string_overhead(size_t len) {
 inline void replay_ops(QCBOREncodeContext* ctx, const std::vector<uint8_t>& ops) {
     using handler_t = const uint8_t* (*)(QCBOREncodeContext*, const uint8_t*);
 
-    // Static dispatch table indexed by enc_op value (0..23)
+    // Static dispatch table indexed by enc_op value (0..26)
     static const handler_t dispatch[32] = {
         /*  0 open_map    */  [](QCBOREncodeContext* c, const uint8_t* p) { QCBOREncode_OpenMap(c);      return p; },
         /*  1 close_map   */  [](QCBOREncodeContext* c, const uint8_t* p) { QCBOREncode_CloseMap(c);     return p; },
@@ -101,9 +101,9 @@ inline void replay_ops(QCBOREncodeContext* ctx, const std::vector<uint8_t>& ops)
         /*  4..9          */  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         /* 10 add_int64  */   [](QCBOREncodeContext* c, const uint8_t* p) { int64_t v;  std::memcpy(&v, p, 8); QCBOREncode_AddInt64(c, v);  return p + 8; },
         /* 11 add_uint64 */   [](QCBOREncodeContext* c, const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); QCBOREncode_AddUInt64(c, v); return p + 8; },
-        /* 12 add_text   */   [](QCBOREncodeContext* c, const uint8_t* p) { uint16_t len; std::memcpy(&len, p, 2); UsefulBufC ub{p + 2, len}; QCBOREncode_AddText(c, ub);  return p + 2 + len; },
-        /* 13 add_text_sz */  [](QCBOREncodeContext* c, const uint8_t* p) { uint16_t len; std::memcpy(&len, p, 2); UsefulBufC ub{p + 2, len}; QCBOREncode_AddText(c, ub);  return p + 2 + len; },
-        /* 14 add_bytes  */   [](QCBOREncodeContext* c, const uint8_t* p) { uint16_t len; std::memcpy(&len, p, 2); UsefulBufC ub{p + 2, len}; QCBOREncode_AddBytes(c, ub); return p + 2 + len; },
+        /* 12 add_text   */   [](QCBOREncodeContext* c, const uint8_t* p) { uint32_t len; std::memcpy(&len, p, 4); UsefulBufC ub{p + 4, len}; QCBOREncode_AddText(c, ub);  return p + 4 + len; },
+        /* 13 add_text_sz */  [](QCBOREncodeContext* c, const uint8_t* p) { uint32_t len; std::memcpy(&len, p, 4); UsefulBufC ub{p + 4, len}; QCBOREncode_AddText(c, ub);  return p + 4 + len; },
+        /* 14 add_bytes  */   [](QCBOREncodeContext* c, const uint8_t* p) { uint32_t len; std::memcpy(&len, p, 4); UsefulBufC ub{p + 4, len}; QCBOREncode_AddBytes(c, ub); return p + 4 + len; },
         /* 15 add_double */   [](QCBOREncodeContext* c, const uint8_t* p) { double v;   std::memcpy(&v, p, 8); QCBOREncode_AddDouble(c, v);   return p + 8; },
         /* 16 add_float  */   [](QCBOREncodeContext* c, const uint8_t* p) { float v;    std::memcpy(&v, p, 4); QCBOREncode_AddFloat(c, v);    return p + 4; },
         /* 17 add_bool   */   [](QCBOREncodeContext* c, const uint8_t* p) { QCBOREncode_AddBool(c, *p != 0);                         return p + 1; },
@@ -115,18 +115,18 @@ inline void replay_ops(QCBOREncodeContext* ctx, const std::vector<uint8_t>& ops)
         /* 23 flt_np    */    [](QCBOREncodeContext* c, const uint8_t* p) { float v;    std::memcpy(&v, p, 4); QCBOREncode_AddFloatNoPreferred(c, v);  return p + 4; },
         /* 24 txt_ref   */    [](QCBOREncodeContext* c, const uint8_t* p) {
             uintptr_t ptr; std::memcpy(&ptr, p, sizeof(ptr)); p += sizeof(ptr);
-            uint16_t  len; std::memcpy(&len, p, 2); p += 2;
+            uint32_t  len; std::memcpy(&len, p, 4); p += 4;
             UsefulBufC ub{reinterpret_cast<const void*>(ptr), len};
             QCBOREncode_AddText(c, ub); return p;
         },
         /* 25 bytes_ref */    [](QCBOREncodeContext* c, const uint8_t* p) {
             uintptr_t ptr; std::memcpy(&ptr, p, sizeof(ptr)); p += sizeof(ptr);
-            uint16_t  len; std::memcpy(&len, p, 2); p += 2;
+            uint32_t  len; std::memcpy(&len, p, 4); p += 4;
             UsefulBufC ub{reinterpret_cast<const void*>(ptr), len};
             QCBOREncode_AddBytes(c, ub); return p;
         },
         /* 26 add_encoded */   [](QCBOREncodeContext* c, const uint8_t* p) {
-            uint16_t len; std::memcpy(&len, p, 2); p += 2;
+            uint32_t len; std::memcpy(&len, p, 4); p += 4;
             UsefulBufC enc{p, len};
             QCBOREncode_AddEncoded(c, enc); return p + len;
         },
@@ -164,20 +164,24 @@ inline void record_u64(std::vector<uint8_t>& buf, detail::enc_op op, uint64_t v)
 
 /** Append an op + text string to the recording buffer. */
 inline void record_text(std::vector<uint8_t>& buf, detail::enc_op op, std::string_view s) {
+    if (s.size() > UINT32_MAX)
+        throw error(errc::input_too_large);
     buf.push_back(static_cast<uint8_t>(op));
-    uint16_t len = static_cast<uint16_t>(s.size());
-    uint8_t ltmp[2]; std::memcpy(ltmp, &len, 2);
-    buf.insert(buf.end(), ltmp, ltmp + 2);
+    uint32_t len = static_cast<uint32_t>(s.size());
+    uint8_t ltmp[4]; std::memcpy(ltmp, &len, 4);
+    buf.insert(buf.end(), ltmp, ltmp + 4);
     buf.insert(buf.end(), reinterpret_cast<const uint8_t*>(s.data()),
                reinterpret_cast<const uint8_t*>(s.data()) + s.size());
 }
 
 /** Append an op + byte span to the recording buffer. */
 inline void record_bytes(std::vector<uint8_t>& buf, detail::enc_op op, const_byte_span b) {
+    if (b.size() > UINT32_MAX)
+        throw error(errc::input_too_large);
     buf.push_back(static_cast<uint8_t>(op));
-    uint16_t len = static_cast<uint16_t>(b.size());
-    uint8_t ltmp[2]; std::memcpy(ltmp, &len, 2);
-    buf.insert(buf.end(), ltmp, ltmp + 2);
+    uint32_t len = static_cast<uint32_t>(b.size());
+    uint8_t ltmp[4]; std::memcpy(ltmp, &len, 4);
+    buf.insert(buf.end(), ltmp, ltmp + 4);
     buf.insert(buf.end(), b.data(), b.data() + b.size());
 }
 
@@ -210,24 +214,28 @@ inline void record_simple(std::vector<uint8_t>& buf, uint64_t v) {
 
 /** Append a zero-copy text reference op (pointer and length only). */
 inline void record_text_ref(std::vector<uint8_t>& buf, std::string_view s) {
+    if (s.size() > UINT32_MAX)
+        throw error(errc::input_too_large);
     buf.push_back(static_cast<uint8_t>(detail::enc_op::add_text_ref));
     uintptr_t ptr = reinterpret_cast<uintptr_t>(s.data());
     uint8_t ptmp[sizeof(ptr)]; std::memcpy(ptmp, &ptr, sizeof(ptr));
     buf.insert(buf.end(), ptmp, ptmp + sizeof(ptr));
-    uint16_t len = static_cast<uint16_t>(s.size());
-    uint8_t ltmp[2]; std::memcpy(ltmp, &len, 2);
-    buf.insert(buf.end(), ltmp, ltmp + 2);
+    uint32_t len = static_cast<uint32_t>(s.size());
+    uint8_t ltmp[4]; std::memcpy(ltmp, &len, 4);
+    buf.insert(buf.end(), ltmp, ltmp + 4);
 }
 
 /** Append a zero-copy byte span reference op (pointer and length only). */
 inline void record_bytes_ref(std::vector<uint8_t>& buf, const_byte_span b) {
+    if (b.size() > UINT32_MAX)
+        throw error(errc::input_too_large);
     buf.push_back(static_cast<uint8_t>(detail::enc_op::add_bytes_ref));
     uintptr_t ptr = reinterpret_cast<uintptr_t>(b.data());
     uint8_t ptmp[sizeof(ptr)]; std::memcpy(ptmp, &ptr, sizeof(ptr));
     buf.insert(buf.end(), ptmp, ptmp + sizeof(ptr));
-    uint16_t len = static_cast<uint16_t>(b.size());
-    uint8_t ltmp[2]; std::memcpy(ltmp, &len, 2);
-    buf.insert(buf.end(), ltmp, ltmp + 2);
+    uint32_t len = static_cast<uint32_t>(b.size());
+    uint8_t ltmp[4]; std::memcpy(ltmp, &len, 4);
+    buf.insert(buf.end(), ltmp, ltmp + 4);
 }
 
 } // namespace detail
@@ -282,6 +290,7 @@ class basic_key_proxy {
         : enc_(&e), owns_map_(owns_map) {}
 
     void close_if_owns();
+    void close_if_owns_noexcept() noexcept;
 
 public:
     ~basic_key_proxy();
@@ -473,6 +482,11 @@ class encoder {
         if (e != QCBOR_SUCCESS)
             throw error(static_cast<errc>(e));
     }
+
+    // Non-throwing close for destructors / noexcept move assignment.
+    // QCBOR keeps the sticky error, so finish() still reports it.
+    void close_map_noexcept() noexcept { QCBOREncode_CloseMap(&ctx_); }
+    void close_array_noexcept() noexcept { QCBOREncode_CloseArray(&ctx_); }
 
     // ── init-list helpers ──────────────────────────────────────────────
 
@@ -891,7 +905,16 @@ inline void basic_key_proxy<Enc>::close_if_owns() {
 }
 
 template<typename Enc>
-inline basic_key_proxy<Enc>::~basic_key_proxy() { close_if_owns(); }
+inline void basic_key_proxy<Enc>::close_if_owns_noexcept() noexcept {
+    if (owns_map_ && !closed_) {
+        enc_->close_map_noexcept();
+        enc_->dec_proxy_map_depth();
+        closed_ = true;
+    }
+}
+
+template<typename Enc>
+inline basic_key_proxy<Enc>::~basic_key_proxy() { close_if_owns_noexcept(); }
 
 template<typename Enc>
 inline basic_key_proxy<Enc>::basic_key_proxy(basic_key_proxy&& o) noexcept
@@ -901,7 +924,7 @@ inline basic_key_proxy<Enc>::basic_key_proxy(basic_key_proxy&& o) noexcept
 template<typename Enc>
 inline basic_key_proxy<Enc>& basic_key_proxy<Enc>::operator=(basic_key_proxy&& o) noexcept {
     if (this != &o) {
-        close_if_owns();
+        close_if_owns_noexcept();
         enc_ = o.enc_; owns_map_ = o.owns_map_; closed_ = o.closed_;
         o.closed_ = true;
     }
@@ -1021,7 +1044,7 @@ inline basic_key_proxy<Enc> basic_key_proxy<Enc>::operator[](const char* subkey)
 template<typename Enc>
 inline basic_map_builder<Enc>::~basic_map_builder() {
     if (enc_ && !closed_) {
-        enc_->close_map();
+        enc_->close_map_noexcept();
     }
 }
 
@@ -1032,7 +1055,7 @@ inline basic_map_builder<Enc>::basic_map_builder(basic_map_builder&& o) noexcept
 template<typename Enc>
 inline basic_map_builder<Enc>& basic_map_builder<Enc>::operator=(basic_map_builder&& o) noexcept {
     if (this != &o) {
-        if (enc_ && !closed_) { enc_->close_map(); }
+        if (enc_ && !closed_) { enc_->close_map_noexcept(); }
         enc_ = o.enc_; closed_ = o.closed_; o.enc_ = nullptr;
     }
     return *this;
@@ -1150,7 +1173,7 @@ inline basic_map_builder<Enc>& basic_map_builder<Enc>::merge(std::string_view ke
 template<typename Enc>
 inline basic_array_builder<Enc>::~basic_array_builder() {
     if (enc_ && !closed_) {
-        enc_->close_array();
+        enc_->close_array_noexcept();
     }
 }
 
@@ -1161,7 +1184,7 @@ inline basic_array_builder<Enc>::basic_array_builder(basic_array_builder&& o) no
 template<typename Enc>
 inline basic_array_builder<Enc>& basic_array_builder<Enc>::operator=(basic_array_builder&& o) noexcept {
     if (this != &o) {
-        if (!closed_) { enc_->close_array(); }
+        if (enc_ && !closed_) { enc_->close_array_noexcept(); }
         enc_ = o.enc_; closed_ = o.closed_; o.enc_ = nullptr;
     }
     return *this;

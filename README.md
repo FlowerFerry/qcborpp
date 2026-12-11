@@ -771,6 +771,15 @@ encoder& enc.add_binary_uuid(const_byte_span uuid, bool as_tag = true);  // exac
 encoder& enc.add_text_uuid(std::string_view text, bool as_tag = true);   // 32 hex or 8-4-4-4-12
 ```
 
+`dynamic_encoder` records text/byte lengths as 32-bit values, so strings and
+`add_encoded` blobs beyond 65535 bytes are supported up to QCBOR's limit.
+Inputs larger than `UINT32_MAX` throw `input_too_large`.
+
+Scope builders (`enc.map()`, `enc.array()`, nested key proxies) close in their
+destructors without throwing. If a write failed with `buffer_too_small`, the
+error stays in the encoder and is reported by `finish()` instead of calling
+`std::terminate`.
+
 #### `dynamic_encoder` (auto-sizing)
 ```cpp
 dynamic_encoder enc;

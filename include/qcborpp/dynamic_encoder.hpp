@@ -42,6 +42,24 @@ class dynamic_encoder {
     /** True when size estimate needs Phase 1 fallback (i.e. float/double preferred). */
     bool has_variable_op_ = false;
 
+    void add_string_estimate(size_t len) {
+        if (len > UINT32_MAX)
+            throw error(errc::input_too_large);
+        const size_t overhead = detail::cbor_string_overhead(len);
+        if (len > SIZE_MAX - overhead ||
+            size_estimate_ > SIZE_MAX - overhead - len)
+            throw error(errc::buffer_too_large);
+        size_estimate_ += overhead + len;
+    }
+
+    // Non-throwing close for destructors / noexcept move assignment.
+    void close_map_noexcept() noexcept {
+        try { close_map(); } catch (...) {}
+    }
+    void close_array_noexcept() noexcept {
+        try { close_array(); } catch (...) {}
+    }
+
     /**
      * Replay recorded ops into a QCBOR context, producing output.
      *
@@ -56,6 +74,8 @@ class dynamic_encoder {
             // ops, but container headers depend on item count (not
             // known at open time). Add margin: each open/close pair
             // may contribute up to 9 bytes (5 header + size field).
+            if (ops_.size() > SIZE_MAX - size_estimate_)
+                throw error(errc::buffer_too_large);
             buf_.resize(size_estimate_ + ops_.size());
             QCBOREncodeContext real_ctx;
             QCBOREncode_Init(&real_ctx,
@@ -263,24 +283,24 @@ public:
         detail::record_u64(ops_, detail::enc_op::add_uint64, v); return *this;
     }
     dynamic_encoder& add_text(std::string_view v) {
-        size_estimate_ += detail::cbor_string_overhead(v.size()) + v.size();
+        add_string_estimate(v.size());
         detail::record_text(ops_, detail::enc_op::add_text, v); return *this;
     }
     dynamic_encoder& add_text(const char* v) {
         return add_text(std::string_view(v));
     }
     dynamic_encoder& add_bytes(const_byte_span v) {
-        size_estimate_ += detail::cbor_string_overhead(v.size()) + v.size();
+        add_string_estimate(v.size());
         detail::record_bytes(ops_, detail::enc_op::add_bytes, v); return *this;
     }
     /** Zero-copy text add — stores (pointer, len), not data. Caller ensures data outlives finish(). */
     dynamic_encoder& add_text_ref(std::string_view s) {
-        size_estimate_ += detail::cbor_string_overhead(s.size()) + s.size();
+        add_string_estimate(s.size());
         detail::record_text_ref(ops_, s); return *this;
     }
     /** Zero-copy byte add — stores (pointer, len), not data. Caller ensures data outlives finish(). */
     dynamic_encoder& add_bytes_ref(const_byte_span b) {
-        size_estimate_ += detail::cbor_string_overhead(b.size()) + b.size();
+        add_string_estimate(b.size());
         detail::record_bytes_ref(ops_, b); return *this;
     }
     dynamic_encoder& add_double(double v) {
