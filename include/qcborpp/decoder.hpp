@@ -17,6 +17,7 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <optional>
 #include <cmath>
@@ -52,6 +53,7 @@ class decoder {
     bool               finished_  = false;
     bool               force_prefetch_ = true;
     bool               map_auto_rewind_ = true;
+    bool               duplicate_keys_seen_ = false;
     uint8_t            first_byte_ = 0;
 
     void check_err() {
@@ -87,6 +89,12 @@ class decoder {
         }
         if (err == QCBOR_ERR_LABEL_NOT_FOUND ||
             err == QCBOR_ERR_UNEXPECTED_TYPE) {
+            if (map_auto_rewind_ && map_depth_ > 0)
+                QCBORDecode_Rewind(&ctx_);
+            throw error(static_cast<errc>(err));
+        }
+        if (err == QCBOR_ERR_DUPLICATE_LABEL) {
+            duplicate_keys_seen_ = true;
             if (map_auto_rewind_ && map_depth_ > 0)
                 QCBORDecode_Rewind(&ctx_);
             throw error(static_cast<errc>(err));
@@ -232,8 +240,11 @@ public:
     std::error_code finish() {
         finished_ = true;
         QCBORError e = QCBORDecode_Finish(&ctx_);
-        return e == QCBOR_SUCCESS ? std::error_code{}
-                                  : make_error_code(static_cast<errc>(e));
+        if (e != QCBOR_SUCCESS)
+            return make_error_code(static_cast<errc>(e));
+        if (duplicate_keys_seen_)
+            return make_error_code(errc::duplicate_label);
+        return {};
     }
 
     /**
@@ -258,6 +269,8 @@ public:
         QCBORError e = QCBORDecode_Finish(&ctx_);
         if (e != QCBOR_SUCCESS)
             throw error(static_cast<errc>(e));
+        if (duplicate_keys_seen_)
+            throw error(errc::duplicate_label);
     }
 
     /**
@@ -267,8 +280,11 @@ public:
     std::error_code error_state() const noexcept {
         QCBORError e = QCBORDecode_GetError(
             const_cast<QCBORDecodeContext*>(&ctx_));
-        return e == QCBOR_SUCCESS ? std::error_code{}
-                                  : make_error_code(static_cast<errc>(e));
+        if (e != QCBOR_SUCCESS)
+            return make_error_code(static_cast<errc>(e));
+        if (duplicate_keys_seen_)
+            return make_error_code(errc::duplicate_label);
+        return {};
     }
 
     /**
@@ -409,13 +425,34 @@ class map_scope {
     std::vector<std::pair<int64_t, decoded_item>> int_cache_;
     /** Label type (INT64 or UINT64) for each int_cache_ entry. */
     std::vector<uint8_t> int_label_types_;
+    /** Text labels seen more than once during prefetch. */
+    std::unordered_set<std::string> duplicate_text_keys_;
+    /** (label type, bits) seen more than once during prefetch. */
+    std::vector<std::pair<uint8_t, int64_t>> duplicate_int_keys_;
     bool prefetched_ = false;
-    /** First QCBOR error seen during prefetch (0 = none). */
+    /** First hard QCBOR error seen during prefetch (0 = none). */
     uint8_t prefetch_error_ = QCBOR_SUCCESS;
 
     void rethrow_prefetch_error() const {
         if (prefetch_error_ != QCBOR_SUCCESS)
             throw error(static_cast<errc>(prefetch_error_));
+    }
+
+    bool has_duplicate_keys() const {
+        return !duplicate_text_keys_.empty() || !duplicate_int_keys_.empty();
+    }
+
+    bool is_duplicate_text(std::string_view key) const {
+        return duplicate_text_keys_.find(std::string(key)) !=
+               duplicate_text_keys_.end();
+    }
+
+    bool is_duplicate_int(int64_t key) const {
+        for (const auto& [type, bits] : duplicate_int_keys_) {
+            if (type == QCBOR_TYPE_INT64 && bits == key)
+                return true;
+        }
+        return false;
     }
 
     explicit map_scope(decoder& d) noexcept : dec_(&d) {}
@@ -1358,6 +1395,8 @@ inline map_scope::map_scope(map_scope&& o) noexcept
     : dec_(o.dec_), exited_(o.exited_), last_label_(std::move(o.last_label_))
     , cache_(std::move(o.cache_)), int_cache_(std::move(o.int_cache_))
     , int_label_types_(std::move(o.int_label_types_))
+    , duplicate_text_keys_(std::move(o.duplicate_text_keys_))
+    , duplicate_int_keys_(std::move(o.duplicate_int_keys_))
     , prefetched_(o.prefetched_), prefetch_error_(o.prefetch_error_)
     { o.dec_ = nullptr; }
 
@@ -1368,6 +1407,8 @@ inline map_scope& map_scope::operator=(map_scope&& o) noexcept {
         cache_           = std::move(o.cache_);
         int_cache_       = std::move(o.int_cache_);
         int_label_types_ = std::move(o.int_label_types_);
+        duplicate_text_keys_ = std::move(o.duplicate_text_keys_);
+        duplicate_int_keys_  = std::move(o.duplicate_int_keys_);
         prefetched_      = o.prefetched_;
         prefetch_error_  = o.prefetch_error_;
         o.dec_ = nullptr;
@@ -1383,21 +1424,29 @@ inline QCBORError map_scope::prefetch_cb(void* ctx, const QCBORItem* item) {
         std::string label(static_cast<const char*>(item->label.string.ptr),
                           item->label.string.len);
         auto [it, inserted] = self->cache_.emplace(
-            std::move(label), decoder::convert_item(*item));
+            label, decoder::convert_item(*item));
         (void)it;
         if (!inserted)
-            return QCBOR_ERR_DUPLICATE_LABEL;
+            self->duplicate_text_keys_.insert(std::move(label));
     } else if (item->uLabelType == QCBOR_TYPE_INT64 ||
                item->uLabelType == QCBOR_TYPE_UINT64) {
         const int64_t bits = item->label.int64;
+        bool duplicate = false;
         for (size_t i = 0; i < self->int_cache_.size(); ++i) {
             if (self->int_label_types_[i] == item->uLabelType &&
-                self->int_cache_[i].first == bits)
-                return QCBOR_ERR_DUPLICATE_LABEL;
+                self->int_cache_[i].first == bits) {
+                duplicate = true;
+                break;
+            }
         }
-        self->int_cache_.emplace_back(bits, decoder::convert_item(*item));
-        self->int_label_types_.push_back(item->uLabelType);
+        if (duplicate) {
+            self->duplicate_int_keys_.emplace_back(item->uLabelType, bits);
+        } else {
+            self->int_cache_.emplace_back(bits, decoder::convert_item(*item));
+            self->int_label_types_.push_back(item->uLabelType);
+        }
     }
+    // Never abort the traversal; duplicates are reported after the full scan.
     return QCBOR_SUCCESS;
 }
 
@@ -1419,10 +1468,14 @@ inline void map_scope::prefetch() {
         dec_->ctx_.uLastError = static_cast<uint8_t>(e);
         throw error(static_cast<errc>(e));
     }
+    if (has_duplicate_keys())
+        dec_->duplicate_keys_seen_ = true;
 }
 
 inline item_proxy map_scope::operator[](std::string_view key) {
     rethrow_prefetch_error();
+    if (is_duplicate_text(key))
+        throw error(errc::duplicate_label);
     last_label_ = std::string(key);
     if (prefetched_) {
         auto it = cache_.find(last_label_);
@@ -1439,6 +1492,8 @@ inline item_proxy map_scope::operator[](std::string_view key) {
 
 inline item_proxy map_scope::operator[](int64_t key) {
     rethrow_prefetch_error();
+    if (is_duplicate_int(key))
+        throw error(errc::duplicate_label);
     if (prefetched_) {
         for (size_t i = 0; i < int_cache_.size(); ++i) {
             if (int_label_types_[i] == QCBOR_TYPE_INT64 &&
@@ -1467,18 +1522,24 @@ inline item_proxy map_scope::operator[](int key) {
 inline size_t map_scope::size() {
     if (!prefetched_) prefetch();
     rethrow_prefetch_error();
+    if (has_duplicate_keys())
+        throw error(errc::duplicate_label);
     return cache_.size() + int_cache_.size();
 }
 
 inline bool map_scope::contains(std::string_view key) {
     if (!prefetched_) prefetch();
     rethrow_prefetch_error();
+    if (is_duplicate_text(key))
+        throw error(errc::duplicate_label);
     return cache_.find(std::string(key)) != cache_.end();
 }
 
 inline bool map_scope::contains(int64_t key) {
     if (!prefetched_) prefetch();
     rethrow_prefetch_error();
+    if (is_duplicate_int(key))
+        throw error(errc::duplicate_label);
     // Scan int-keyed cache; only INT64 labels match the int64 API.
     for (size_t i = 0; i < int_cache_.size(); ++i) {
         if (int_label_types_[i] == QCBOR_TYPE_INT64 &&
@@ -1491,6 +1552,8 @@ inline bool map_scope::contains(int64_t key) {
 inline std::optional<item_proxy> map_scope::find(std::string_view key) {
     if (!prefetched_) prefetch();
     rethrow_prefetch_error();
+    if (is_duplicate_text(key))
+        throw error(errc::duplicate_label);
     auto it = cache_.find(std::string(key));
     if (it == cache_.end()) return std::nullopt;
     return item_proxy{*dec_, it->second, std::string(it->first)};
@@ -1499,6 +1562,8 @@ inline std::optional<item_proxy> map_scope::find(std::string_view key) {
 inline std::optional<item_proxy> map_scope::find(int64_t key) {
     if (!prefetched_) prefetch();
     rethrow_prefetch_error();
+    if (is_duplicate_int(key))
+        throw error(errc::duplicate_label);
     for (size_t i = 0; i < int_cache_.size(); ++i) {
         if (int_label_types_[i] == QCBOR_TYPE_INT64 &&
             int_cache_[i].first == key)
@@ -1511,6 +1576,8 @@ template<typename F>
 inline map_scope& map_scope::for_each(F&& visitor) {
     if (!prefetched_) prefetch();
     rethrow_prefetch_error();
+    if (has_duplicate_keys())
+        throw error(errc::duplicate_label);
     // prefetch() stores all string-keyed entries in cache_.
     // Integer-keyed entries are not in the cache.
     for (auto& [key, val] : cache_)
@@ -1522,6 +1589,8 @@ template<typename F>
 inline map_scope& map_scope::for_each_int(F&& visitor) {
     if (!prefetched_) prefetch();
     rethrow_prefetch_error();
+    if (has_duplicate_keys())
+        throw error(errc::duplicate_label);
     for (auto& entry : int_cache_)
         visitor(entry.first, entry.second);
     return *this;
