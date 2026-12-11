@@ -385,7 +385,9 @@ public:
      * Appends entries without opening/closing the map. Typical use:
      * enc.map().merge({{"key1", 1}, {"key2", "hello"}});
      *
-     * Each entry must be a cbor_ref pair. Map remains open after merge.
+     * Each entry must be exactly a 2-element {key, value} pair; keys may be
+     * any CBOR type. Invalid entries throw instead of being skipped.
+     * Map remains open after merge.
      */
     void merge(std::initializer_list<cbor_ref> items);
 
@@ -503,6 +505,9 @@ class encoder {
         }
         return true;
     }
+
+    /** Append any cbor_ref via the complete writer (used by map merge). */
+    void append_ref(const cbor_ref& ref) { encode_ref(ref); }
 
     /** Encode a cbor_ref tree recursively into the encoder buffer. */
     void encode_ref(const cbor_ref& ref) {
@@ -1091,40 +1096,16 @@ inline basic_key_proxy<Enc> basic_map_builder<Enc>::operator[](const char* key) 
 template<typename Enc>
 inline void basic_map_builder<Enc>::merge(std::initializer_list<cbor_ref> items) {
     for (auto& ref : items) {
-        if (ref.list_count() < 2) continue;       // not a pair
+        if (!detail::valid_forced_map_pair(ref, false))
+            throw error(errc::unexpected_type,
+                        "merge() requires 2-element {key, value} pairs");
         auto& k = ref.list_data()[0];
         auto& v = ref.list_data()[1];
-        if (k.kind_ != cbor_ref::kind::string_v) continue;
-        auto key_proxy = (*this)[std::string_view{k.str_ptr_, k.str_len_}];
-        // Dispatch value by type
-        switch (v.kind_) {
-            case cbor_ref::kind::int64_v:   key_proxy = v.i64_; break;
-            case cbor_ref::kind::double_v:  key_proxy = v.d_;   break;
-            case cbor_ref::kind::string_v:  key_proxy = std::string_view{v.str_ptr_, v.str_len_}; break;
-            case cbor_ref::kind::bool_v:    key_proxy = v.b_;   break;
-            case cbor_ref::kind::null_v:    key_proxy = nullptr; break;
-            case cbor_ref::kind::map_v:     {
-                auto nested = key_proxy.map();
-                nested.merge({v.list_data(), v.list_data() + v.list_count()});
-                break;
-            }
-            case cbor_ref::kind::array_v:   {
-                auto nested = key_proxy.array();
-                for (size_t i = 0; i < v.list_count(); ++i) {
-                    auto& elem = v.list_data()[i];
-                    switch (elem.kind_) {
-                        case cbor_ref::kind::int64_v:   nested.add(elem.i64_); break;
-                        case cbor_ref::kind::double_v:  nested.add(elem.d_);   break;
-                        case cbor_ref::kind::string_v:  nested.add(std::string_view{elem.str_ptr_, elem.str_len_}); break;
-                        case cbor_ref::kind::bool_v:    nested.add(elem.b_);   break;
-                        case cbor_ref::kind::null_v:    nested.add(nullptr);   break;
-                        default: break;
-                    }
-                }
-                break;
-            }
-            default: break;
-        }
+        // Reuse the encoder's complete cbor_ref writer so every key and value
+        // kind (uint64, bytes, time_point, days, list, array, map, imap) is
+        // handled exactly like the initializer-list constructor.
+        enc_->append_ref(k);
+        enc_->append_ref(v);
     }
 }
 

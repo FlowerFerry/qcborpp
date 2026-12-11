@@ -148,6 +148,9 @@ public:
     }
 
 private:
+    /** Append any cbor_ref via the complete writer (used by map merge). */
+    void append_ref(const cbor_ref& ref) { write_ref(ref); }
+
     /** Write a cbor_ref tree into the dynamic encoder via recorded ops. */
     void write_ref(const cbor_ref& ref) {
         switch (ref.kind_) {

@@ -486,6 +486,12 @@ auto m = enc.map();
 m.merge({{"a", 1}, {"b", "hello"}, {"c", 3.14}});
 ```
 
+Each entry must be exactly a 2-element `{key, value}` pair. Keys may be any
+CBOR type; values use the same complete writer as the initializer-list
+constructor, including `uint64_t`, byte strings, chrono values, nested maps
+and arrays. Malformed entries throw `errc::unexpected_type` instead of being
+silently skipped.
+
 **Works with dynamic_encoder too:**
 
 ```cpp
