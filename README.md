@@ -215,6 +215,12 @@ and `finish()` is clean once the proxy and its map scope are gone. Do not let
 a chained proxy outlive its decoder. Integer subkeys chain the same way:
 `m["meta"][1]`.
 
+Text labels are matched by length, so `m[""]` and labels containing embedded
+NUL bytes work for scalar getters in both prefetch modes. QCBOR v1.2 cannot
+enter a nested map/array by a length-based text label, so `as_map()` /
+`as_array()` on an empty or NUL-containing text label throws
+`errc::unexpected_type` instead of silently reading the wrong entry.
+
 ## Performance Guide
 
 `force_prefetch` (default `true`) controls whether `dec.map()` and `as_map()` automatically traverse the map on entry. When `true`, all entries are cached immediately — subsequent `operator[]` calls are O(1) cache hits. Set to `false` for maps where you only need 1-2 lookups or want explicit control via `prefetch()`.

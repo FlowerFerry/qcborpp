@@ -420,6 +420,10 @@ public:
 private:
     static decoded_item convert_item(const QCBORItem& item);
 
+    // Length-aware text-label lookup. QCBOR's InMapSZ APIs stop at NUL and
+    // treat an empty label as no label; GetItemsInMap compares ptr+len.
+    decoded_item lookup_text_item(std::string_view key);
+
     /** Implementation for get_items_in_map using native QCBORDecode_GetItemsInMap. */
     std::error_code impl_get_items_in_map(const std::vector<item_spec>& specs,
                                            std::vector<decoded_item>& out);
@@ -687,6 +691,7 @@ class item_proxy {
     friend class array_scope;
     decoder*     dec_;
     bool         is_int_label_ = false;
+    bool         has_text_label_ = false;
     bool         has_cached_   = false;
     int64_t      int_label_    = 0;
     std::string  str_label_;
@@ -702,14 +707,15 @@ class item_proxy {
 
     // Cache hit with a string label: preserves label for as_map()/as_array() lookups.
     item_proxy(decoder& d, const decoded_item& di, std::string str_label) noexcept
-        : dec_(&d), str_label_(std::move(str_label)), cached_(di), has_cached_(true) {}
+        : dec_(&d), has_text_label_(true), str_label_(std::move(str_label)), cached_(di), has_cached_(true) {}
 
     // Cache hit with an int label.
     item_proxy(decoder& d, const decoded_item& di, int64_t int_label) noexcept
         : dec_(&d), is_int_label_(true), int_label_(int_label), cached_(di), has_cached_(true) {}
 
     item_proxy(decoder& d, const std::string& label, bool is_int, int64_t ilabel) noexcept
-        : dec_(&d), is_int_label_(is_int), int_label_(ilabel), str_label_(label) {}
+        : dec_(&d), is_int_label_(is_int), has_text_label_(!is_int)
+        , int_label_(ilabel), str_label_(label) {}
 
     // Throw if cached_ type does not match expected, otherwise no-op.
     // Called from as_*() cached paths so get_or/try_get catch type mismatches.
@@ -765,6 +771,12 @@ class item_proxy {
     // Enter this proxy's value as a map and return a child proxy that owns the
     // entered level until the chain is destroyed.
     item_proxy enter_child(bool int_subkey, int64_t ikey, std::string_view skey);
+
+    // True for a text label that is empty or contains an embedded NUL.
+    bool is_special_text_key() const noexcept {
+        return has_text_label_ &&
+               (str_label_.empty() || str_label_.find('\0') != std::string::npos);
+    }
 
 public:
     // ── implicit conversions ──
@@ -1537,6 +1549,12 @@ inline item_proxy map_scope::operator[](std::string_view key) {
         decoded_item di{};
         return item_proxy{*dec_, di, last_label_};
     }
+    if (key.empty() || key.find('\0') != std::string_view::npos) {
+        // SZ APIs cannot express an empty or embedded-NUL text label.
+        // Resolve eagerly with the length-aware lookup so scalar getters
+        // work; as_map()/as_array() reject such labels explicitly.
+        return item_proxy{*dec_, dec_->lookup_text_item(key), last_label_};
+    }
     return item_proxy{*dec_, last_label_, false, 0};
 }
 
@@ -1891,7 +1909,7 @@ inline decoded_item item_proxy::fetch_item() const {
     if (is_int_label_) {
         QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
                                   QCBOR_TYPE_ANY, &item);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
                                    QCBOR_TYPE_ANY, &item);
     } else {
@@ -1944,7 +1962,7 @@ inline std::string_view item_proxy::as_string() const {
     UsefulBufC text{nullptr, 0};
     if (is_int_label_) {
         QCBORDecode_GetTextStringInMapN(dec_->raw_ctx(), int_label_, &text);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetTextStringInMapSZ(dec_->raw_ctx(), str_label_.c_str(), &text);
     } else {
         QCBORDecode_GetTextString(dec_->raw_ctx(), &text);
@@ -1958,7 +1976,7 @@ inline const_byte_span item_proxy::as_bytes() const {
     UsefulBufC bytes{nullptr, 0};
     if (is_int_label_) {
         QCBORDecode_GetByteStringInMapN(dec_->raw_ctx(), int_label_, &bytes);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetByteStringInMapSZ(dec_->raw_ctx(), str_label_.c_str(), &bytes);
     } else {
         QCBORDecode_GetByteString(dec_->raw_ctx(), &bytes);
@@ -1981,7 +1999,7 @@ inline bool item_proxy::as_bool() const {
     bool v = false;
     if (is_int_label_) {
         QCBORDecode_GetBoolInMapN(dec_->raw_ctx(), int_label_, &v);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetBoolInMapSZ(dec_->raw_ctx(), str_label_.c_str(), &v);
     } else {
         QCBORDecode_GetBool(dec_->raw_ctx(), &v);
@@ -1993,10 +2011,13 @@ inline bool item_proxy::as_bool() const {
 // ── item_proxy sub-structures ──
 
 inline map_scope item_proxy::as_map() {
+    if (is_special_text_key())
+        throw error(errc::unexpected_type,
+                    "empty or NUL-containing text key cannot be entered as a container");
     const bool chained = static_cast<bool>(chain_);
     if (is_int_label_) {
         QCBORDecode_EnterMapFromMapN(dec_->raw_ctx(), int_label_);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_EnterMapFromMapSZ(dec_->raw_ctx(), str_label_.c_str());
     } else {
         QCBORDecode_EnterMap(dec_->raw_ctx(), nullptr);
@@ -2010,10 +2031,13 @@ inline map_scope item_proxy::as_map() {
 }
 
 inline array_scope item_proxy::as_array() {
+    if (is_special_text_key())
+        throw error(errc::unexpected_type,
+                    "empty or NUL-containing text key cannot be entered as a container");
     const bool chained = static_cast<bool>(chain_);
     if (is_int_label_) {
         QCBORDecode_EnterArrayFromMapN(dec_->raw_ctx(), int_label_);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_EnterArrayFromMapSZ(dec_->raw_ctx(), str_label_.c_str());
     } else {
         QCBORDecode_EnterArray(dec_->raw_ctx(), nullptr);
@@ -2111,7 +2135,7 @@ inline std::string_view item_proxy::fn_name(tag_requirement tag_req) const { \
     UsefulBufC result{nullptr, 0}; \
     if (is_int_label_) { \
         spiffy_fn##InMapN(dec_->raw_ctx(), int_label_, static_cast<uint8_t>(tag_req), &result); \
-    } else if (!str_label_.empty()) { \
+    } else if (has_text_label_) { \
         spiffy_fn##InMapSZ(dec_->raw_ctx(), str_label_.c_str(), static_cast<uint8_t>(tag_req), &result); \
     } else { \
         spiffy_fn(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result); \
@@ -2151,7 +2175,7 @@ inline int64_t item_proxy::fn_name(tag_requirement tag_req) const { \
     int64_t result = 0; \
     if (is_int_label_) { \
         spiffy_fn##InMapN(dec_->raw_ctx(), int_label_, static_cast<uint8_t>(tag_req), &result); \
-    } else if (!str_label_.empty()) { \
+    } else if (has_text_label_) { \
         spiffy_fn##InMapSZ(dec_->raw_ctx(), str_label_.c_str(), static_cast<uint8_t>(tag_req), &result); \
     } else { \
         spiffy_fn(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result); \
@@ -2208,7 +2232,7 @@ inline const_byte_span item_proxy::as_bignum() const {
     if (is_int_label_) {
         QCBORDecode_GetBignumInMapN(dec_->raw_ctx(), int_label_,
             static_cast<uint8_t>(tag_requirement::must_be_tag), &result, &is_negative);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetBignumInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
             static_cast<uint8_t>(tag_requirement::must_be_tag), &result, &is_negative);
     } else {
@@ -2245,14 +2269,14 @@ inline exp_and_mantissa item_proxy::as_decimal_fraction(tag_requirement tag_req)
     // QCBOR's decimal-fraction path can report a missing label as
     // UNEXPECTED_TYPE (61); probe the label first so it stays
     // LABEL_NOT_FOUND (68) like the other lazy getters.
-    if (is_int_label_ || !str_label_.empty())
+    if (is_int_label_ || has_text_label_)
         (void)type();
     // Map-path fallback: use QCBOR Spiffy.
     int64_t mantissa = 0, exponent = 0;
     if (is_int_label_) {
         QCBORDecode_GetDecimalFractionInMapN(dec_->raw_ctx(), int_label_,
             static_cast<uint8_t>(tag_req), &mantissa, &exponent);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetDecimalFractionInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
             static_cast<uint8_t>(tag_req), &mantissa, &exponent);
     } else {
@@ -2289,7 +2313,7 @@ inline exp_and_mantissa item_proxy::as_bigfloat(tag_requirement tag_req) const {
     if (is_int_label_) {
         QCBORDecode_GetBigFloatInMapN(dec_->raw_ctx(), int_label_,
             static_cast<uint8_t>(tag_req), &mantissa, &exponent);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetBigFloatInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
             static_cast<uint8_t>(tag_req), &mantissa, &exponent);
     } else {
@@ -2325,7 +2349,7 @@ inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requiremen
     bool is_tag257 = false;
     if (is_int_label_) {
         QCBORDecode_GetMIMEMessageInMapN(dec_->raw_ctx(), int_label_, static_cast<uint8_t>(tag_req), &result, &is_tag257);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetMIMEMessageInMapSZ(dec_->raw_ctx(), str_label_.c_str(), static_cast<uint8_t>(tag_req), &result, &is_tag257);
     } else {
         QCBORDecode_GetMIMEMessage(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result, &is_tag257);
@@ -2352,7 +2376,7 @@ inline const_byte_span item_proxy::as_uuid(tag_requirement tag_req) const {
     UsefulBufC result{nullptr, 0};
     if (is_int_label_) {
         QCBORDecode_GetBinaryUUIDInMapN(dec_->raw_ctx(), int_label_, static_cast<uint8_t>(tag_req), &result);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetBinaryUUIDInMapSZ(dec_->raw_ctx(), str_label_.c_str(), static_cast<uint8_t>(tag_req), &result);
     } else {
         QCBORDecode_GetBinaryUUID(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result);
@@ -2371,7 +2395,7 @@ inline cbor_type item_proxy::type() const {
     if (has_cached_)
         return cached_.type;
 
-    if (is_int_label_ || !str_label_.empty()) {
+    if (is_int_label_ || has_text_label_) {
         QCBORItem item;
         if (is_int_label_) {
             QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
@@ -2480,7 +2504,7 @@ inline bool item_proxy::is_tag() const {
         QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
                                   QCBOR_TYPE_ANY, &item);
         dec_->auto_rewind_check();
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
                                    QCBOR_TYPE_ANY, &item);
         dec_->auto_rewind_check();
@@ -2504,9 +2528,12 @@ inline std::optional<uint64_t> item_proxy::tag_number() {
 
 inline item_proxy item_proxy::enter_child(bool int_subkey, int64_t ikey,
                                           std::string_view skey) {
+    if (is_special_text_key())
+        throw error(errc::unexpected_type,
+                    "empty or NUL-containing text key cannot be entered as a container");
     if (is_int_label_) {
         QCBORDecode_EnterMapFromMapN(dec_->raw_ctx(), int_label_);
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_EnterMapFromMapSZ(dec_->raw_ctx(), str_label_.c_str());
     } else {
         QCBORDecode_EnterMap(dec_->raw_ctx(), nullptr);
@@ -2523,6 +2550,9 @@ inline item_proxy item_proxy::enter_child(bool int_subkey, int64_t ikey,
     item_proxy p = int_subkey
         ? item_proxy{*dec_, {}, true, ikey}
         : item_proxy{*dec_, std::string(skey), false, 0};
+    if (!int_subkey && (skey.empty() || skey.find('\0') != std::string_view::npos)) {
+        p = item_proxy{*dec_, dec_->lookup_text_item(skey), std::string(skey)};
+    }
     p.chain_ = std::move(seg);
     return p;
 }
@@ -2553,7 +2583,7 @@ inline void item_proxy::resolve() {
         QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
                                   QCBOR_TYPE_ANY, &item);
         dec_->auto_rewind_check();
-    } else if (!str_label_.empty()) {
+    } else if (has_text_label_) {
         QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
                                    QCBOR_TYPE_ANY, &item);
         dec_->auto_rewind_check();
@@ -2568,6 +2598,20 @@ inline void item_proxy::resolve() {
 // ============================================================================
 // decoder static/private method implementations
 // ============================================================================
+
+inline decoded_item decoder::lookup_text_item(std::string_view key) {
+    QCBORItem search[2] = {};
+    search[0].uDataType  = QCBOR_TYPE_ANY;
+    search[0].uLabelType = QCBOR_TYPE_TEXT_STRING;
+    search[0].label.string = UsefulBufC{key.data(), key.size()};
+    search[1].uLabelType = QCBOR_TYPE_NONE;
+
+    QCBORDecode_GetItemsInMap(&ctx_, search);
+    const QCBORError e = QCBORDecode_GetError(&ctx_);
+    if (e != QCBOR_SUCCESS)
+        throw error(static_cast<errc>(e));
+    return convert_item(search[0]);
+}
 
 inline decoded_item decoder::convert_item(const QCBORItem& item) {
     decoded_item di;
