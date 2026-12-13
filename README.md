@@ -23,79 +23,134 @@ qcborpp provides modern C++ idioms — RAII, `operator[]`, method chaining, exce
 
 ## Scope & Lifetime
 
-`item_proxy` objects returned by `map_scope::operator[]` and `array_scope::next()` have
-a well-defined lifetime contract that depends on the decoder's prefetch mode.
+`item_proxy` lifetime depends on three separate things:
 
-### Prefetch mode (default: `force_prefetch=true`)
+  1. whether the proxy was cached (prefetch, scalar array item, explicit `resolve()`);
+  2. whether the operation is a scalar read or a container enter (`as_map()` / `as_array()`);
+  3. whether the decoder, input buffer and optional memory pool are still alive.
 
-When `force_prefetch` is `true` (the default), `dec.map()` and `as_map()` automatically
-prefetch all map entries into an internal cache.  `operator[]` returns an `item_proxy`
-whose value is fully cached and **remains valid after the parent `map_scope` is destroyed**.
+### Cached scalar proxies (prefetch mode)
+
+With `force_prefetch=true` (default), `map_scope::operator[]` returns a proxy with
+a cached scalar value. Cached scalar getters remain usable after the parent
+`map_scope` is destroyed, as long as the decoder and input data are alive:
 
 ```cpp
 decoder dec(data);
 item_proxy p([&]() {
     auto m = dec.map();       // prefetches entire map
-    return m["key"];           // cached hit — value is 42
-}());                          // ← map_scope destroyed here
+    return m["key"];           // cached scalar
+}());                          // map_scope destroyed
 
-int64_t v = p.get_or(-1);     // ✓ OK — reads cached value → 42
-p.is_resolved();               // ✓ true
-p.as_int64();                  // ✓ OK — same cache
+int64_t v = p.get_or(-1);      // OK: cached -> 42
+p.as_int64();                  // OK: cached scalar
 ```
 
-### Non-prefetch mode (`force_prefetch=false`)
-
-When `force_prefetch` is `false`, `operator[]` returns a **label-only** `item_proxy`
-with no cached value.  After the parent `map_scope` is destroyed, any access that
-requires QCBOR context (e.g. `as_int64()`, `as_map()`) **throws `errc::map_not_entered`**
-because the decoder is no longer inside a map.  `is_resolved()` returns `false`.
+A cached container does **not** become enterable after its scope is gone:
 
 ```cpp
-decoder dec(data);
-dec.set_force_prefetch(false);
 item_proxy p([&]() {
-    auto m = dec.map();        // no prefetch
-    return m["key"];           // label-only proxy
-}());                          // ← map_scope destroyed
+    auto m = dec.map();
+    return m["outer"];         // cached map item
+}());
 
-p.is_resolved();               // false
-p.get_or(-1);                  // ✗ throws map_not_entered (lazy lookup fails)
-p.as_map();                    // ✗ throws map_not_entered
+p.is_resolved();               // true
+p.as_map();                    // throws map_not_entered: needs a live map scope
 ```
 
-### Explicit resolve
+`as_map()` / `as_array()` are not cache reads; they must enter the container in
+the decoder, so the parent map scope must still be alive.
 
-Call `resolve()` on a lazy `item_proxy` **before** the parent `map_scope` is destroyed
-to cache the value, making it safe to use afterwards:
+### Lazy proxies (force_prefetch=false)
+
+`operator[]` returns a label-only proxy. After the parent `map_scope` is
+destroyed, any lookup that needs QCBOR context throws `errc::map_not_entered`:
 
 ```cpp
 decoder dec(data);
 dec.set_force_prefetch(false);
 item_proxy p([&]() {
     auto m = dec.map();
-    auto proxy = m["key"];
-    proxy.resolve();           // force cache now
-    return proxy;
-}());                          // ← map_scope destroyed
+    return m["key"];
+}());                          // map_scope destroyed
 
-p.is_resolved();               // true
-int64_t v = p.get_or(-1);     // ✓ OK — cached by resolve()
+p.is_resolved();               // false
+p.get_or(-1);                  // throws map_not_entered (not the default)
+p.as_map();                    // throws map_not_entered
 ```
+
+`get_or()` is **not** noexcept. It catches `label_not_found` and
+`unexpected_type` and returns the default for those cases, but other errors
+such as `map_not_entered` propagate. It cannot be used to hide a dead scope.
+
+### Explicit resolve
+
+`resolve()` inside the map scope caches a scalar label:
+
+```cpp
+item_proxy p([&]() {
+    auto m = dec.map();
+    auto q = m["key"];
+    q.resolve();               // cache while the map is entered
+    return q;
+}());
+
+p.get_or(-1);                  // OK: scalar cached -> 42
+```
+
+`resolve()` does not create a map context for containers. A resolved `map` or
+`array` proxy still needs a live parent scope for `as_map()` / `as_array()`.
 
 ### Array scope
 
-`array_scope::next()` always returns a fully-cached `item_proxy` (the value is decoded
-on the spot).  These proxies are safe to use after the `array_scope` is destroyed.
+`array_scope::next()` treats scalars and containers differently:
+
+  - scalar: decoded immediately and cached; the proxy is safe after the
+    `array_scope` is destroyed;
+  - map/array: returns a bare, uncached proxy (`is_resolved() == false`).
+    Call `as_map()` / `as_array()` while the `array_scope` is still alive.
+
+```cpp
+// [{"x":1}, 42]
+decoder dec(data);
+item_proxy scalar([&]() {
+    auto a = dec.array();
+    { auto inner = a.next().as_map(); (void)inner; } // consume the map
+    return a.next();           // cached scalar 42
+}());
+scalar.get_or(-1);             // OK -> 42
+
+item_proxy container([&]() {
+    auto a = dec.array();
+    return a.next();           // bare map proxy
+}());
+container.is_resolved();       // false
+container.as_map();            // throws: array_scope is gone
+```
+
+### Decoder, input buffer and memory pool
+
+- `decoder` borrows the input bytes; it does not copy them. The input buffer
+  must outlive the decoder and every proxy/`decoded_item` that holds a text or
+  byte `string_view`.
+- `item_proxy` stores a `decoder*`; the decoder must outlive all proxies.
+  `decoder`'s destructor calls `finish()`, so do not use proxies after that.
+- `set_mem_pool()` allocations are referenced by decoded strings and labels.
+  The pool must outlive the decoder and all proxies/`decoded_item` values that
+  use those allocations. `data_allocated` / `label_allocated` only indicate
+  allocator ownership; they do not extend any lifetime.
 
 ### Summary
 
 | Scenario | After parent scope destroyed | Notes |
 |----------|------------------------------|-------|
-| `array_scope::next()` | ✓ safe | Always cached |
-| `map_scope::operator[]`, prefetch | ✓ safe | Cached by prefetch |
-| `map_scope::operator[]`, non-prefetch | ✗ throws `map_not_entered` | Lazy, no cache |
-| `map_scope::operator[]` + `resolve()` | ✓ safe | Explicit cache before scope exit |
+| `array_scope::next()`, scalar | ✓ safe | Decoded and cached |
+| `array_scope::next()`, map/array | ✗ throws | Bare proxy; enter before scope exit |
+| `map_scope::operator[]`, prefetch, scalar getter | ✓ safe | Cached; decoder/input must live |
+| `map_scope::operator[]`, prefetch, `as_map()`/`as_array()` | ✗ throws `map_not_entered` | Needs live map context |
+| `map_scope::operator[]`, non-prefetch, scalar getter | ✗ throws `map_not_entered` | Lazy, no cache |
+| `map_scope::operator[]` + `resolve()`, scalar | ✓ safe | Scalar cache only |
+| `map_scope::operator[]` + `resolve()`, container | ✗ throws | `resolve()` does not enter later |
 | `map_scope::find()` | same as `operator[]` | Depends on prefetch mode |
 | `decoder::get_items_in_map()` | ✓ safe | Returns `decoded_item`, not proxy |
 

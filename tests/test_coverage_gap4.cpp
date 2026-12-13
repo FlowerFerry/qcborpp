@@ -757,6 +757,97 @@ TEST_CASE("item_proxy: resolve() makes lazy proxy accessible after scope exit", 
     CHECK(it.get_or(-1) == 42);      // still works after scope exit
 }
 
+TEST_CASE("item_proxy: lazy get_or after scope exit throws map_not_entered", "[decoder][scope_lifetime]") {
+    uint8_t buf[128];
+    encoder enc(byte_span{buf, sizeof(buf)});
+    {
+        auto m = enc.map();
+        m["key"] = 42;
+    }
+    auto data = enc.finish();
+
+    decoder dec(data);
+    dec.set_force_prefetch(false);
+
+    item_proxy it([&]() {
+        auto m = dec.map();
+        return m["key"];
+    }());
+    dec.set_map_auto_rewind(false);
+
+    CHECK_THROWS_AS(it.get_or(-1), qcborpp::error);
+}
+
+TEST_CASE("item_proxy: prefetched container still needs a live map scope", "[decoder][scope_lifetime]") {
+    uint8_t buf[256];
+    encoder enc(byte_span{buf, sizeof(buf)});
+    {
+        auto m = enc.map();
+        auto inner = m["outer"].map();
+        inner["inner"] = 5;
+    }
+    auto data = enc.finish();
+
+    decoder dec(data);
+    item_proxy it([&]() {
+        auto m = dec.map();
+        return m["outer"];
+    }());
+
+    CHECK(it.is_resolved() == true);
+    CHECK_THROWS_AS(it.as_map(), qcborpp::error);
+}
+
+TEST_CASE("item_proxy: resolve() does not make container access safe", "[decoder][scope_lifetime]") {
+    uint8_t buf[256];
+    encoder enc(byte_span{buf, sizeof(buf)});
+    {
+        auto m = enc.map();
+        auto inner = m["outer"].map();
+        inner["inner"] = 5;
+    }
+    auto data = enc.finish();
+
+    decoder dec(data);
+    dec.set_force_prefetch(false);
+
+    item_proxy it([&]() {
+        auto m = dec.map();
+        auto p = m["outer"];
+        p.resolve();
+        return p;
+    }());
+
+    CHECK(it.is_resolved() == true);
+    CHECK_THROWS_AS(it.as_map(), qcborpp::error);
+}
+
+TEST_CASE("array_scope: next() caches scalars but not containers", "[decoder][scope_lifetime]") {
+    // [{"x":1}, 42]
+    const uint8_t data[] = {0x82, 0xA1, 0x61, 'x', 0x01, 0x18, 0x2A};
+
+    {
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        item_proxy container([&]() {
+            auto a = dec.array();
+            return a.next();
+        }());
+        CHECK(container.is_resolved() == false);
+        CHECK_THROWS_AS(container.as_map(), qcborpp::error);
+    }
+
+    {
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        item_proxy scalar([&]() {
+            auto a = dec.array();
+            { auto inner = a.next().as_map(); (void)inner; } // consume the map
+            return a.next();
+        }());
+        CHECK(scalar.is_resolved() == true);
+        CHECK(scalar.get_or(-1) == 42);
+    }
+}
+
 // ============================================================================
 // Encoding failure → corrupt data fed to decoder
 // ============================================================================
