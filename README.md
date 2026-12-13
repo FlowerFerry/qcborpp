@@ -1015,6 +1015,11 @@ struct decoded_item {
 };
 ```
 
+`label.text_label` / `label.int64_label` / `label.uint64_label` is populated
+according to `label_type`. Unknown simple values use `value.simple_val`;
+`date_epoch` values fill `value.epoch_date_val` with both whole seconds and the
+fractional part.
+
 #### Spans
 ```cpp
 struct byte_span       { uint8_t* ptr;       size_t len; };  // mutable

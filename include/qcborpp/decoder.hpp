@@ -2171,6 +2171,7 @@ inline int64_t item_proxy::cached_epoch_value(
         const decoded_item& di, decoder& dec) {
     switch (di.type) {
     case cbor_type::date_epoch:
+        return di.value.epoch_date_val.seconds;
     case cbor_type::days_epoch:
     case cbor_type::int64:
         return di.value.int64_val;
@@ -2689,6 +2690,22 @@ inline decoded_item decoder::convert_item(const QCBORItem& item) {
     di.data_allocated = item.uDataAlloc != 0;
     di.label_allocated = item.uLabelAlloc != 0;
 
+    switch (item.uLabelType) {
+    case QCBOR_TYPE_TEXT_STRING:
+        di.label.text_label = std::string_view(
+            static_cast<const char*>(item.label.string.ptr),
+            item.label.string.len);
+        break;
+    case QCBOR_TYPE_INT64:
+        di.label.int64_label = item.label.int64;
+        break;
+    case QCBOR_TYPE_UINT64:
+        di.label.uint64_label = item.label.uint64;
+        break;
+    default:
+        break;
+    }
+
 #ifndef QCBOR_DISABLE_TAGS
     // Preserve raw tag codes (known tags are folded into uDataType).
     for (uint32_t i = 0; i < QCBOR_MAX_TAGS_PER_ITEM; ++i) {
@@ -2750,10 +2767,16 @@ inline decoded_item decoder::convert_item(const QCBORItem& item) {
             item.val.string.len);
         break;
     case QCBOR_TYPE_DATE_EPOCH:
-        di.value.int64_val = item.val.epochDate.nSeconds;
+        di.value.epoch_date_val.seconds = item.val.epochDate.nSeconds;
+#ifndef USEFULBUF_DISABLE_ALL_FLOAT
+        di.value.epoch_date_val.fraction = item.val.epochDate.fSecondsFraction;
+#endif
         break;
     case QCBOR_TYPE_DAYS_EPOCH:
         di.value.int64_val = item.val.epochDays;
+        break;
+    case QCBOR_TYPE_UKNOWN_SIMPLE:
+        di.value.simple_val = item.val.uSimple;
         break;
     // Semantic tagged types — bignum (was missing from cache, caused
     // array-path getter failures since the cursor had moved past the item).

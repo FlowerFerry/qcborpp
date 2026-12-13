@@ -64,6 +64,7 @@ add_executable(qcborpp_tests
     test_chained_lookup_scope.cpp
     test_text_key_length.cpp
     test_array_scope_status.cpp
+    test_decoded_item_contract.cpp
     test_coverage_gap4.cpp
     test_wire_format.cpp
     test_numeric_conversion.cpp
