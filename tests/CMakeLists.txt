@@ -1,9 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
 
-# QCBOR is a C library. Enable C only when tests are requested so normal
-# header-only consumers do not need a C compiler.
-enable_language(C)
-
 # ── Tests must self-contain their dependencies ──
 
 # ── 1. Fetch Catch2 (header-only test framework) ──
@@ -25,6 +21,11 @@ endif()
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 
 # ── 2. Fetch and build QCBOR ──
+# QCBOR is a C library. CMake languages are global, so enable C immediately
+# before fetching QCBOR; this keeps earlier Catch2 configuration C++-only and
+# only requires a C compiler on the QCBOR/test path.
+enable_language(C)
+
 FetchContent_Declare(
     qcbor_dep
     GIT_REPOSITORY https://github.com/laurencelundblade/QCBOR.git
