@@ -51,6 +51,7 @@ class decoder {
     int                map_depth_  = 0;
     int                array_depth_ = 0;
     int64_t            array_count_ = 0;
+    bool               array_indefinite_ = false;
     bool               finished_  = false;
     bool               force_prefetch_ = true;
     bool               map_auto_rewind_ = true;
@@ -144,6 +145,7 @@ class decoder {
         check_err();
         ++array_depth_;
         array_count_ = item.val.uCount;
+        array_indefinite_ = (array_count_ == UINT16_MAX);
     }
     void exit_array() {
         if (ctx_.uLastError == QCBOR_ERR_NO_MORE_ITEMS || ctx_.uLastError == QCBOR_ERR_HIT_END)
@@ -1337,15 +1339,26 @@ class array_scope {
     friend class item_proxy;
     decoder* dec_;
     bool     exited_ = false;
-    size_t   count_  = 0;
+    bool     indefinite_ = false;
+    mutable bool     size_known_ = false;
+    mutable size_t   count_ = 0;
+    mutable size_t   consumed_ = 0;
     /** Entered parent levels owned by a chained item_proxy. */
     std::shared_ptr<decoder::chain_segment> parent_chain_;
 
-    explicit array_scope(decoder& d) noexcept : dec_(&d), count_(d.array_count_) {}
+    explicit array_scope(decoder& d) noexcept
+        : dec_(&d)
+        , indefinite_(d.array_indefinite_)
+        , size_known_(!indefinite_)
+        , count_(indefinite_ ? 0 : static_cast<size_t>(d.array_count_)) {}
 
     array_scope(decoder& d,
                 std::shared_ptr<decoder::chain_segment> parent_chain) noexcept
-        : dec_(&d), count_(d.array_count_), parent_chain_(std::move(parent_chain)) {}
+        : dec_(&d)
+        , indefinite_(d.array_indefinite_)
+        , size_known_(!indefinite_)
+        , count_(indefinite_ ? 0 : static_cast<size_t>(d.array_count_))
+        , parent_chain_(std::move(parent_chain)) {}
 
 public:
     ~array_scope();
@@ -1358,10 +1371,12 @@ public:
     /**
      * @brief  Check whether all items in the array have been consumed.
      *
-     * Uses QCBORDecode_PeekNext to test whether the next item is
-     * NO_MORE_ITEMS or HIT_END.
+     * Distinguishes a normal end (QCBOR_ERR_NO_MORE_ITEMS) from input
+     * truncation (QCBOR_ERR_HIT_END).  A truncated array throws
+     * errc::hit_end instead of being reported as done.
      *
      * @return true when iteration is complete.
+     * @throws error on HIT_END or other decode errors.
      */
     bool done() const;
 
@@ -1373,19 +1388,31 @@ public:
      * returned — call as_map() or as_array() to enter.
      *
      * @return An item_proxy for the next item.
-     * @throws error if the array has been fully consumed.
+     * @throws error if the array has been fully consumed or is truncated.
      */
     item_proxy next();
 
     /**
      * @brief  Return the total number of items in the array.
      *
-     * This is the count reported by the CBOR array header. It does not
-     * change as items are consumed.
+     * For definite-length arrays this is the count from the CBOR header and
+     * is available immediately.  For indefinite-length arrays this is 0
+     * until the array has been traversed to its normal end; after that it is
+     * the actual item count.  Use size_known() to distinguish "0 because
+     * empty" from "0 because unknown".
      *
-     * @return The item count.
+     * @return The item count, or 0 when an indefinite array is not complete.
      */
-    size_t size() const noexcept { return count_; }
+    size_t size() const noexcept { return size_known_ ? count_ : 0; }
+
+    /** @brief True for an indefinite-length CBOR array. */
+    bool is_indefinite() const noexcept { return indefinite_; }
+
+    /** @brief True when size() is a reliable total. */
+    bool size_known() const noexcept { return size_known_; }
+
+    /** @brief Number of items consumed so far. */
+    size_t consumed() const noexcept { return consumed_; }
 
     /**
      * @brief  Access the parent decoder.
@@ -1706,13 +1733,17 @@ inline array_scope::~array_scope() {
 }
 
 inline array_scope::array_scope(array_scope&& o) noexcept
-    : dec_(o.dec_), exited_(o.exited_), count_(o.count_)
+    : dec_(o.dec_), exited_(o.exited_)
+    , indefinite_(o.indefinite_), size_known_(o.size_known_)
+    , count_(o.count_), consumed_(o.consumed_)
     , parent_chain_(std::move(o.parent_chain_)) { o.dec_ = nullptr; }
 
 inline array_scope& array_scope::operator=(array_scope&& o) noexcept {
     if (this != &o) {
         if (dec_ && !exited_) { try { dec_->exit_array(); } catch (...) {} }
-        dec_ = o.dec_; exited_ = o.exited_; count_ = o.count_;
+        dec_ = o.dec_; exited_ = o.exited_;
+        indefinite_ = o.indefinite_; size_known_ = o.size_known_;
+        count_ = o.count_; consumed_ = o.consumed_;
         parent_chain_ = std::move(o.parent_chain_);
         o.dec_ = nullptr;
     }
@@ -1722,7 +1753,28 @@ inline array_scope& array_scope::operator=(array_scope&& o) noexcept {
 inline bool array_scope::done() const {
     QCBORItem item;
     QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &item);
-    return e == QCBOR_ERR_NO_MORE_ITEMS || e == QCBOR_ERR_HIT_END;
+    if (e == QCBOR_ERR_NO_MORE_ITEMS) {
+        if (indefinite_) {
+            // QCBOR returns NO_MORE_ITEMS both for a real break and for a
+            // truncated input.  At a real break the nesting count cursor is
+            // zero; with no break it remains UINT16_MAX.
+            const QCBORDecodeNesting& nesting = dec_->ctx_.nesting;
+            const uint16_t remaining = nesting.pCurrent
+                ? nesting.pCurrent->u.ma.uCountCursor : UINT16_MAX;
+            if (remaining == UINT16_MAX)
+                throw error(errc::hit_end);
+            count_ = consumed_;
+            size_known_ = true;
+        } else if (consumed_ < count_) {
+            throw error(errc::hit_end);
+        }
+        return true;
+    }
+    if (e == QCBOR_ERR_HIT_END)
+        throw error(errc::hit_end);
+    if (e != QCBOR_SUCCESS)
+        throw error(static_cast<errc>(e));
+    return false;
 }
 
 // Strategy for next():
@@ -1741,10 +1793,12 @@ inline item_proxy array_scope::next() {
     }
     if (peek.uDataType == QCBOR_TYPE_MAP || peek.uDataType == QCBOR_TYPE_ARRAY) {
         // Container: bare proxy. as_map()/as_array() call Enter* to consume header.
+        ++consumed_;
         return item_proxy{*dec_};
     }
     // Scalar: VGetNext consumes + cache for getters.
     decoded_item di = dec_->v_get_next();
+    ++consumed_;
     return item_proxy{*dec_, di};
 }
 
@@ -2035,15 +2089,28 @@ inline array_scope item_proxy::as_array() {
         throw error(errc::unexpected_type,
                     "empty or NUL-containing text key cannot be entered as a container");
     const bool chained = static_cast<bool>(chain_);
+    QCBORItem item{};
     if (is_int_label_) {
+        QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
+                                  QCBOR_TYPE_ARRAY, &item);
+        QCBORError e = QCBORDecode_GetError(dec_->raw_ctx());
+        if (e != QCBOR_SUCCESS)
+            throw error(static_cast<errc>(e));
         QCBORDecode_EnterArrayFromMapN(dec_->raw_ctx(), int_label_);
     } else if (has_text_label_) {
+        QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
+                                   QCBOR_TYPE_ARRAY, &item);
+        QCBORError e = QCBORDecode_GetError(dec_->raw_ctx());
+        if (e != QCBOR_SUCCESS)
+            throw error(static_cast<errc>(e));
         QCBORDecode_EnterArrayFromMapSZ(dec_->raw_ctx(), str_label_.c_str());
     } else {
-        QCBORDecode_EnterArray(dec_->raw_ctx(), nullptr);
+        QCBORDecode_EnterArray(dec_->raw_ctx(), &item);
     }
     dec_->auto_rewind_check();
     dec_->array_depth_++;
+    dec_->array_count_ = item.val.uCount;
+    dec_->array_indefinite_ = (item.val.uCount == UINT16_MAX);
     array_scope as = chained ? array_scope{*dec_, chain_} : array_scope{*dec_};
     return as;
 }

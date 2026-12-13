@@ -972,9 +972,12 @@ Tagged `as_*()` getters enforce the same type/tag rules in the prefetch cache, t
 #### `array_scope` — returned by `dec.array()`
 | Method | Description |
 |--------|-------------|
-| `done()` | Check if all items consumed |
+| `done()` | Check if all items consumed; throws `hit_end` on truncated input |
 | `next()` | Read next item; returns `item_proxy` |
-| `size()` | Total item count (if available) |
+| `size()` | Total item count; 0 while an indefinite array is not fully traversed |
+| `size_known()` | Whether `size()` is a reliable total |
+| `is_indefinite()` | Whether this is an indefinite-length array |
+| `consumed()` | Items consumed so far |
 
 ---
 
