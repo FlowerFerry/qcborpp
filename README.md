@@ -1060,7 +1060,13 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Network access to GitHub is required for the initial build.
+`QCBORPP_BUILD_TESTS` defaults to `ON` for a standalone top-level build and
+`OFF` when qcborpp is added with `add_subdirectory()`. Tests honor the parent's
+`QCBOR_OPT_DISABLE_FLOAT_HW_USE` and `BUILD_QCBOR_TEST` settings instead of
+overwriting them; because the suite uses floating-point date conversions, a
+hardware-float-disabled QCBOR (`QCBOR_OPT_DISABLE_FLOAT_HW_USE=ON`) makes the
+tests configure fail with an explicit error. Network access to GitHub is
+required for the initial build.
 
 ---
 

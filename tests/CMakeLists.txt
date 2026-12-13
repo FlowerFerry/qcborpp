@@ -26,9 +26,17 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/laurencelundblade/QCBOR.git
     GIT_TAG        v1.2
 )
-# Override QCBOR's own CMake options to avoid building its tests
-set(BUILD_QCBOR_TEST OFF CACHE BOOL "" FORCE)
-set(QCBOR_OPT_DISABLE_FLOAT_HW_USE OFF CACHE BOOL "" FORCE)
+# Keep QCBOR's own test target off by default, but do not overwrite a parent
+# project's choice. QCBOR_OPT_DISABLE_FLOAT_HW_USE is intentionally left alone:
+# the tests must run with the same QCBOR configuration as the consumer.
+if(QCBOR_OPT_DISABLE_FLOAT_HW_USE)
+    message(FATAL_ERROR
+        "qcborpp tests require QCBOR hardware floating point. "
+        "Set QCBOR_OPT_DISABLE_FLOAT_HW_USE=OFF or QCBORPP_BUILD_TESTS=OFF.")
+endif()
+if(NOT DEFINED BUILD_QCBOR_TEST)
+    set(BUILD_QCBOR_TEST OFF CACHE STRING "Build QCBOR test suite")
+endif()
 FetchContent_GetProperties(qcbor_dep)
 if(NOT qcbor_dep_POPULATED)
     FetchContent_MakeAvailable(qcbor_dep)

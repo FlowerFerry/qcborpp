@@ -47,7 +47,15 @@ else()
 endif()
 
 # ── Tests (self-contained, auto-fetch QCBOR) ──
-option(QCBORPP_BUILD_TESTS "Build qcborpp unit tests" ON)
+# Keep tests opt-in for consumers that add qcborpp via add_subdirectory();
+# standalone builds keep the historical ON default.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(_qcborpp_tests_default ON)
+else()
+    set(_qcborpp_tests_default OFF)
+endif()
+option(QCBORPP_BUILD_TESTS "Build qcborpp unit tests" ${_qcborpp_tests_default})
+unset(_qcborpp_tests_default)
 
 if(QCBORPP_BUILD_TESTS)
     enable_testing()
