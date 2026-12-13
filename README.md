@@ -1120,8 +1120,9 @@ ctest --test-dir build --output-on-failure
 `QCBOR_OPT_DISABLE_FLOAT_HW_USE` and `BUILD_QCBOR_TEST` settings instead of
 overwriting them; because the suite uses floating-point date conversions, a
 hardware-float-disabled QCBOR (`QCBOR_OPT_DISABLE_FLOAT_HW_USE=ON`) makes the
-tests configure fail with an explicit error. Network access to GitHub is
-required for the initial build.
+tests configure fail with an explicit error. A C compiler is required when tests
+are enabled (QCBOR is compiled as C). Network access to GitHub is required for
+the initial build.
 
 ---
 

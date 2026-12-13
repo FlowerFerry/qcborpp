@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.15)
 
+# QCBOR is a C library. Enable C only when tests are requested so normal
+# header-only consumers do not need a C compiler.
+enable_language(C)
+
 # ── Tests must self-contain their dependencies ──
 
 # ── 1. Fetch Catch2 (header-only test framework) ──
