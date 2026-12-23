@@ -75,6 +75,7 @@ add_executable(qcborpp_tests
     test_forced_map_validation.cpp
     test_merge_validation.cpp
     test_chained_lookup_scope.cpp
+    test_proxy_scope_identity.cpp
     test_text_key_length.cpp
     test_array_scope_status.cpp
     test_decoded_item_contract.cpp

@@ -83,6 +83,12 @@ p.as_map();                    // throws map_not_entered
 `unexpected_type` and returns the default for those cases, but other errors
 such as `map_not_entered` propagate. It cannot be used to hide a dead scope.
 
+Scope identity is checked, not merely nesting depth. The decoder remembers
+which map/array scope is currently active, so a proxy from another scope is
+rejected with `map_not_entered` even when an outer map is still entered or a
+different chained lookup keeps the decoder inside its levels. A lookup never
+falls back to whichever map happens to be on the cursor.
+
 ### Explicit resolve
 
 `resolve()` inside the map scope caches a scalar label:
@@ -250,10 +256,12 @@ if (dec.is_map()) {
     auto version = double{m["version"]};
 
     // Nested array
-    auto tags = m["tags"].as_array();
-    while (!tags.done()) {
-        std::string_view tag = tags.next();
-        // ...
+    {
+        auto tags = m["tags"].as_array();
+        while (!tags.done()) {
+            std::string_view tag = tags.next();
+            // ...
+        }
     }
 
     // Chained nested map
@@ -306,8 +314,8 @@ auto v2 = int64_t{m["key2"]};
 
 // Option B: batch — pass all keys at once
 std::vector<decoder::item_spec> specs;
-specs.push_back({"key1", cbor_type::int64});
-specs.push_back({"key2", cbor_type::text_string});
+specs.push_back(decoder::item_spec{0, "key1", cbor_type::int64, false});
+specs.push_back(decoder::item_spec{0, "key2", cbor_type::text_string, false});
 std::vector<decoded_item> out;
 m.get_items(specs, out);
 ```
@@ -327,62 +335,109 @@ Encoder choice:
 
 ```cpp
 // ── encode ──
-using namespace std::chrono;
+uint8_t buf[512];
+encoder enc(byte_span{buf, sizeof(buf)});
+{
+    auto m = enc.map();
+    using namespace std::chrono;
 
-// epoch seconds (CBOR tag 1)
-m["created"] = int64_t(1710000000);          // raw epoch via operator=
-m["updated"] = system_clock::now();            // std::chrono auto-converts
-enc.add_date_epoch(1710000000);                // low-level
+    // epoch seconds (CBOR tag 1)
+    m["created"] = system_clock::time_point{seconds(1710000000)};
+    m["updated"] = system_clock::now();
 
-// epoch days (CBOR tag 100)
-m["expires"] = duration<unsigned, ratio<86400>>(30);  // 30 days via operator=
-enc.add_days_epoch(30);                                // low-level int
+    // epoch days (CBOR tag 100)
+    m["expires"] = duration<unsigned, std::ratio<86400>>(30);
 
-// date string (CBOR tag 0) / days string (CBOR tag 1004)
-enc.add_date_string("2024-03-09");
-enc.add_days_string("2024-03-09");
+    // date string (CBOR tag 0) / days string (CBOR tag 1004)
+    m["date_str"].tag(0) = std::string_view{"2024-03-09"};
+    m["days_str"].tag(1004) = std::string_view{"2024-03-09"};
+}
+auto data = enc.finish();
 
 // ── decode ──
+decoder dec(data);
+auto m = dec.map();
 auto created = m["created"].as_time_point();          // → time_point
 auto expires = m["expires"].as_days_duration();       // → duration<int64_t,ratio<86400>>
 int64_t raw_sec  = m["created"].as_date_epoch();      // → 1710000000
 int64_t raw_days = m["expires"].as_days_epoch();      // → 30
+auto date_str = m["date_str"].as_date_string();
+auto days_str = m["days_str"].as_days_string();
 ```
+
+For a single top-level value, the low-level equivalents are
+`enc.add_date_epoch(...)`, `enc.add_date(...)`, `enc.add_days_epoch(...)`,
+`enc.add_days(...)`, `enc.add_date_string(...)`, and `enc.add_days_string(...)`.
 
 ### Semantic Tags — URI, base64, UUID, regex, MIME
 
 ```cpp
-// ── encode ──
-m["homepage"]    = std::string_view{"https://example.com"};  // plain text...
-enc.add_uri("https://example.com");                          // ...or tagged URI
-enc.add_b64_text("SGVsbG8=");
-enc.add_binary_uuid(byte_span{uuid_bytes.data(), 16});
-enc.add_text_uuid("550e8400-e29b-41d4-a716-446655440000");   // text form, hyphens allowed
-enc.add_regex("^[a-z]+@[a-z]+\\\\.com$");
-enc.add_mime_data("{\"key\": 1}");
+uint8_t buf[512];
+uint8_t uuid_bytes[16] = {};
+encoder enc(byte_span{buf, sizeof(buf)});
+{
+    auto m = enc.map();
 
-// ── decode ──
+    // keyed values with the required tags
+    m["homepage"].tag(32) = std::string_view{"https://example.com"}; // URI
+    m["payload"].tag(34)  = std::string_view{"SGVsbG8="};            // base64
+    m["id"].tag(37)       = const_byte_span{uuid_bytes, 16};         // UUID
+    m["pattern"].tag(35)  = std::string_view{"^[a-z]+@[a-z]+\\.com$"};
+    m["mime"].tag(36)     = std::string_view{"{\"key\": 1}"};
+}
+auto data = enc.finish();
+
+// decode
+decoder dec(data);
+auto m = dec.map();
 std::string_view uri = m["homepage"].as_uri();    // requires tag 32
 std::string_view b64 = m["payload"].as_b64_text();
-const_byte_span uuid  = m["id"].as_uuid();        // requires tag 37
+const_byte_span uuid  = m["id"].as_uuid();        // requires tag 37, 16 bytes
+auto regex  = m["pattern"].as_regex();
+auto mime   = m["mime"].as_mime_data();
 ```
+
+The low-level `enc.add_uri`, `enc.add_b64_text`, `enc.add_b64url_text`,
+`enc.add_regex`, `enc.add_mime_data`, `enc.add_binary_uuid`, and
+`enc.add_text_uuid` helpers emit the same tagged values for top-level use.
 
 ### Bignums, Decimal Fractions, Bigfloats
 
 ```cpp
+uint8_t buf[512];
 uint8_t big[] = {0x01, 0x00, 0x00, 0x00};   // 16777216 in big-endian
+encoder enc(byte_span{buf, sizeof(buf)});
+{
+    auto m = enc.map();
+    m["big"].tag(2) = const_byte_span{big, sizeof(big)}; // positive bignum
+    m["neg"].tag(3) = const_byte_span{big, sizeof(big)}; // negative bignum
 
-enc.add_bignum_positive(byte_span{big, 4});  // CBOR tag 2
-enc.add_bignum_negative(byte_span{big, 4});  // CBOR tag 3
-enc.add_decimal_fraction(314159, -5);        // 3.14159 (tag 4)
-enc.add_bigfloat(13107, -13);                // 1.6 (tag 5)
+    {
+        auto df = m["val"].tag(4).array();               // decimal fraction
+        df << -5 << 314159;                              // 3.14159
+    }
+    {
+        auto bf = m["bf"].tag(5).array();                // bigfloat
+        bf << -13 << 13107;                              // 1.6
+    }
+}
+auto data = enc.finish();
 
 // decode
-auto bn = m["big"].as_bignum();  // decoded_item with bytes + sign
+decoder dec(data);
+auto m = dec.map();
+auto bn = m["big"].as_bignum();     // const_byte_span magnitude; sign via type()
 auto df = m["val"].as_decimal_fraction();  // exp_and_mantissa
+auto bf = m["bf"].as_bigfloat();           // exp_and_mantissa
 // df.is_bignum() → false: df.as_integer() → std::optional<int64_t>
 // df.is_bignum() → true: df.as_big_num() → std::optional<const_byte_span>
 ```
+
+`as_bignum()` returns the magnitude bytes (`const_byte_span`); the sign is
+available from `type()` (`pos_bignum` / `neg_bignum`). The low-level
+`enc.add_bignum_positive`, `enc.add_bignum_negative`,
+`enc.add_decimal_fraction`, and `enc.add_bigfloat` helpers emit the same
+tagged values for top-level use.
 
 ### Integer-Keyed Maps
 
@@ -394,7 +449,7 @@ m[2] = true;
 m[3] = 3.14;
 
 // decode
-auto v1 = int64_t{m[1]};
+auto v1 = std::string_view{m[1]};
 auto v2 = m[2].as_bool();
 ```
 
@@ -449,7 +504,8 @@ auto data = enc.finish();
 **Nested structures:**
 
 ```cpp
-encoder enc(buf, {
+uint8_t buf[512];
+encoder enc(byte_span{buf, sizeof(buf)}, {
     {"answer", {{"everything", 42}}},             // nested map
     {"list",   {1, 0, 2}},                         // array (auto-detected)
     {"object", {{"currency", "USD"}, {"value", 42.99}}},
@@ -466,7 +522,8 @@ encoder enc(buf, {
 **Override inference with factories:**
 
 ```cpp
-encoder enc(buf, {
+uint8_t buf[512];
+encoder enc(byte_span{buf, sizeof(buf)}, {
     {"tags",     arr({"a", "b", "c"})},            // force array
     {"metadata", map({{"ver", 1}, {"lang", "en"}})}, // force map (any key type)
     {"dict",     imap({{1, "first"}, {2, "second"}})},// force int-keyed map
@@ -479,7 +536,8 @@ encoder enc(buf, {
 **Arrays of objects:**
 
 ```cpp
-encoder enc(buf, {
+uint8_t buf[1024];
+encoder enc(byte_span{buf, sizeof(buf)}, {
     {"rows", arr({
         map({{"id", 1}, {"name", "alpha"}}),
         map({{"id", 2}, {"name", "beta"}}),
@@ -502,10 +560,11 @@ auto data = enc.finish();
 **Chrono support:**
 
 ```cpp
+uint8_t buf[512];
 using namespace std::chrono;
-encoder enc(buf, {
+encoder enc(byte_span{buf, sizeof(buf)}, {
     {"created", system_clock::now()},
-    {"expires", duration<int, ratio<86400>>(30)},
+    {"expires", duration<int, std::ratio<86400>>(30)},
 });
 ```
 
@@ -571,11 +630,13 @@ m.merge("flag", nullptr);
 **Additional types (uint64_t, byte span, chrono):**
 
 ```cpp
+uint8_t raw_data[] = {0xDE, 0xAD, 0xBE, 0xEF};
+size_t len = sizeof(raw_data);
 auto m = enc.map();
 m.merge("max_val", uint64_t(18446744073709551615ULL));
 m.merge("blob", const_byte_span{raw_data, len});
 m.merge("timestamp", std::chrono::system_clock::now());
-m.merge("expiry", std::chrono::days(30));
+m.merge("expiry", std::chrono::duration<int, std::ratio<86400>>(30));
 ```
 
 ### Decode Performance — pick your strategy
@@ -583,6 +644,7 @@ m.merge("expiry", std::chrono::days(30));
 ```cpp
 auto m = dec.map();
 
+std::vector<std::string_view> keys = {"key1", "key2"};
 // Strategy A: prefetch (best for many lookups)
 m.prefetch();
 for (auto& key : keys) {                   // 50 keys → ~16 us
@@ -591,8 +653,8 @@ for (auto& key : keys) {                   // 50 keys → ~16 us
 
 // Strategy B: batch (best for known key list)
 std::vector<decoder::item_spec> specs = {
-    {"key1", cbor_type::int64},
-    {"key2", cbor_type::text_string},
+    {0, "key1", cbor_type::int64, false},
+    {0, "key2", cbor_type::text_string, false},
 };
 std::vector<decoded_item> out;
 m.get_items(specs, out);                    // single pass for all keys
@@ -675,6 +737,7 @@ if (m.contains("optional_field")) {
 // contains() auto-prefetches; subsequent operator[] is O(1) from cache
 
 // Integer-keyed maps also supported:
+decoder dec2(data);
 auto m2 = dec2.map();
 if (m2.contains(42)) {
     auto val = std::string_view{m2[42]};           // safe access by integer key
@@ -715,7 +778,7 @@ m.for_each([](std::string_view key, decoded_item val) {
 auto m = dec.map();
 m.for_each_int([](int64_t key, decoded_item val) {
     // key is the CBOR integer label
-    int64_t v = val.value.int64;
+    int64_t v = val.value.int64_val;
     // ...
 });
 // for_each_int auto-prefetches and returns *this for chaining
@@ -759,7 +822,8 @@ m["other"]  = 42;  // THROWS error(errc::close_mismatch) — depth guard
 
 ```cpp
 // Direct QCBOR calls — no builders, no RAII
-encoder enc(buf);
+uint8_t buf[512];
+encoder enc(byte_span{buf, sizeof(buf)});
 enc.open_map();
     enc.add_text("key");
     enc.add_int64(42);
@@ -943,8 +1007,8 @@ using dynamic_array_builder = basic_array_builder<dynamic_encoder>;
 ```
 | Method | Description |
 |--------|-------------|
-|| `add(T v)` | Add element of type T (int64_t, uint64_t, string_view, double, float, bool, nullptr, const_byte_span) |
-|| `operator<<(T v)` | Stream-style add (same types as add) |
+| `add(T v)` | Add element of type T (int64_t, uint64_t, string_view, double, float, bool, nullptr, const_byte_span) |
+| `operator<<(T v)` | Stream-style add (same types as add) |
 | `add_map()` | Add nested map element, returns `basic_map_builder<Enc>` |
 | `add_array()` | Add nested array element, returns `basic_array_builder<Enc>` |
 
@@ -968,7 +1032,7 @@ decoder dec(const_byte_span data);
 | `rewind()` | Reset decode cursor to start |
 | `v_get_next()` | Get next item (V-variant, throws on error), returns `decoded_item` |
 | `v_peek_next()` | Peek at next item without consuming, returns `decoded_item` |
-| `get_next()` | Get next item (returns error via return), returns `decoded_item` |
+| `get_next()` | Get next item (throws on error), returns `decoded_item` |
 | `item_spec` | Struct: `{int64_t label_int; const char* label_str; cbor_type type; bool is_int_label;}` |
 | `get_items_in_map(specs, out)` | Batch-decode from top-level map; returns `std::error_code` |
 
@@ -984,9 +1048,9 @@ decoder dec(const_byte_span data);
 | `contains(int64_t)` | Auto-prefetches; check if an int-key exists |
 | `size()` | Entry count (auto-prefetches) |
 | `empty()` | True if size == 0 (auto-prefetches) |
-| `for_each(f)` | Iterate (key, item_proxy) pairs — string keys only (auto-prefetches) |
+| `for_each(f)` | Iterate (key, decoded_item) pairs — string keys only (auto-prefetches) |
 | `for_each_int(f)` | Iterate (int64_t key, decoded_item val) — int keys only (auto-prefetches) |
-| `get_or(key, def)` | Lookup with fallback; returns decoded_item |
+| `get_or(key, def)` | Lookup with fallback; returns decoded value |
 | `try_get<T>(key)` | Lookup returning `std::optional<T>` |
 
 #### `item_proxy` — returned by `m["key"]`

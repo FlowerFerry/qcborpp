@@ -58,13 +58,44 @@ class decoder {
     bool               duplicate_keys_seen_ = false;
     uint8_t            first_byte_ = 0;
 
+    // Each entered map/array level receives a unique scope id. Proxies record
+    // the id of the scope that created them; operations that need the QCBOR
+    // cursor are rejected unless that id is the innermost active level.
+    using scope_id = uint64_t;
+    static constexpr scope_id invalid_scope_id = 0;
+    scope_id              next_scope_id_ = 0;
+    std::vector<scope_id> scope_stack_;
+
+    scope_id push_scope() {
+        const scope_id id = ++next_scope_id_;
+        scope_stack_.push_back(id);
+        return id;
+    }
+    void pop_scope() noexcept {
+        if (!scope_stack_.empty())
+            scope_stack_.pop_back();
+    }
+    scope_id current_scope_id() const noexcept {
+        return scope_stack_.empty() ? invalid_scope_id : scope_stack_.back();
+    }
+    bool is_current_scope(scope_id id) const noexcept {
+        return id != invalid_scope_id && current_scope_id() == id;
+    }
+    void require_current_scope(scope_id id) const {
+        if (!is_current_scope(id))
+            throw error(errc::map_not_entered,
+                        "scope is no longer the active decode scope");
+    }
+
     // One entered map level. It exits the map in its destructor, so a chain of
     // item_proxy temporaries unwinds in reverse order.
     struct entered_map_token {
         decoder* dec = nullptr;
+        scope_id id  = invalid_scope_id;
         bool     exited = false;
 
-        explicit entered_map_token(decoder& d) noexcept : dec(&d) {}
+        entered_map_token(decoder& d, scope_id sid) noexcept
+            : dec(&d), id(sid) {}
         ~entered_map_token();
     };
 
@@ -75,8 +106,8 @@ class decoder {
         std::shared_ptr<chain_segment>    parent;
         std::shared_ptr<entered_map_token> token;
 
-        chain_segment(std::shared_ptr<chain_segment> p, decoder& d)
-            : parent(std::move(p)), token(std::make_shared<entered_map_token>(d)) {}
+        chain_segment(std::shared_ptr<chain_segment> p, decoder& d, scope_id sid)
+            : parent(std::move(p)), token(std::make_shared<entered_map_token>(d, sid)) {}
     };
 
     void check_err() {
@@ -125,10 +156,11 @@ class decoder {
         throw error(static_cast<errc>(err));
     }
 
-    void enter_map() {
+    scope_id enter_map() {
         QCBORDecode_EnterMap(&ctx_, nullptr);
         check_err();
         ++map_depth_;
+        return push_scope();
     }
     void exit_map() {
         // VGetNext may have set uLastError to NO_MORE_ITEMS.
@@ -138,14 +170,16 @@ class decoder {
         QCBORDecode_ExitMap(&ctx_);
         check_err();
         --map_depth_;
+        pop_scope();
     }
-    void enter_array() {
+    scope_id enter_array() {
         QCBORItem item;
         QCBORDecode_EnterArray(&ctx_, &item);
         check_err();
         ++array_depth_;
         array_count_ = item.val.uCount;
         array_indefinite_ = (array_count_ == UINT16_MAX);
+        return push_scope();
     }
     void exit_array() {
         if (ctx_.uLastError == QCBOR_ERR_NO_MORE_ITEMS || ctx_.uLastError == QCBOR_ERR_HIT_END)
@@ -153,6 +187,7 @@ class decoder {
         QCBORDecode_ExitArray(&ctx_);
         check_err();
         --array_depth_;
+        pop_scope();
     }
 
 public:
@@ -436,6 +471,8 @@ private:
 inline decoder::entered_map_token::~entered_map_token() {
     if (!dec || exited || dec->finished_ || dec->map_depth_ <= 0)
         return;
+    if (dec->current_scope_id() != id)
+        return;
     exited = true;
     try { dec->exit_map(); } catch (...) {}
 }
@@ -451,6 +488,7 @@ class map_scope {
     friend class decoder;
     friend class item_proxy;
     decoder* dec_;
+    decoder::scope_id scope_id_ = decoder::invalid_scope_id;
     bool     exited_ = false;
     /** The last label set for map lookups. */
     std::string last_label_;
@@ -492,11 +530,12 @@ class map_scope {
         return false;
     }
 
-    explicit map_scope(decoder& d) noexcept : dec_(&d) {}
+    map_scope(decoder& d, decoder::scope_id sid) noexcept
+        : dec_(&d), scope_id_(sid) {}
 
-    map_scope(decoder& d,
+    map_scope(decoder& d, decoder::scope_id sid,
               std::shared_ptr<decoder::chain_segment> parent_chain) noexcept
-        : dec_(&d), parent_chain_(std::move(parent_chain)) {}
+        : dec_(&d), scope_id_(sid), parent_chain_(std::move(parent_chain)) {}
 
 public:
     ~map_scope();
@@ -692,6 +731,9 @@ class item_proxy {
     friend class map_scope;
     friend class array_scope;
     decoder*     dec_;
+    // Scope this proxy was looked up from. Operations that use the QCBOR
+    // cursor require this to be the innermost active scope.
+    decoder::scope_id scope_id_ = decoder::invalid_scope_id;
     bool         is_int_label_ = false;
     bool         has_text_label_ = false;
     bool         has_cached_   = false;
@@ -702,21 +744,27 @@ class item_proxy {
     // so intermediate temporaries cannot exit a level still in use.
     std::shared_ptr<decoder::chain_segment> chain_;
 
-    explicit item_proxy(decoder& d) noexcept : dec_(&d) {}
+    item_proxy(decoder& d, decoder::scope_id sid) noexcept
+        : dec_(&d), scope_id_(sid) {}
 
-    item_proxy(decoder& d, const decoded_item& di) noexcept
-        : dec_(&d), cached_(di), has_cached_(true) {}
+    item_proxy(decoder& d, const decoded_item& di, decoder::scope_id sid) noexcept
+        : dec_(&d), scope_id_(sid), cached_(di), has_cached_(true) {}
 
     // Cache hit with a string label: preserves label for as_map()/as_array() lookups.
-    item_proxy(decoder& d, const decoded_item& di, std::string str_label) noexcept
-        : dec_(&d), has_text_label_(true), str_label_(std::move(str_label)), cached_(di), has_cached_(true) {}
+    item_proxy(decoder& d, const decoded_item& di, std::string str_label,
+               decoder::scope_id sid) noexcept
+        : dec_(&d), scope_id_(sid), has_text_label_(true)
+        , str_label_(std::move(str_label)), cached_(di), has_cached_(true) {}
 
     // Cache hit with an int label.
-    item_proxy(decoder& d, const decoded_item& di, int64_t int_label) noexcept
-        : dec_(&d), is_int_label_(true), int_label_(int_label), cached_(di), has_cached_(true) {}
+    item_proxy(decoder& d, const decoded_item& di, int64_t int_label,
+               decoder::scope_id sid) noexcept
+        : dec_(&d), scope_id_(sid), is_int_label_(true)
+        , int_label_(int_label), cached_(di), has_cached_(true) {}
 
-    item_proxy(decoder& d, const std::string& label, bool is_int, int64_t ilabel) noexcept
-        : dec_(&d), is_int_label_(is_int), has_text_label_(!is_int)
+    item_proxy(decoder& d, const std::string& label, bool is_int,
+               int64_t ilabel, decoder::scope_id sid) noexcept
+        : dec_(&d), scope_id_(sid), is_int_label_(is_int), has_text_label_(!is_int)
         , int_label_(ilabel), str_label_(label) {}
 
     // Throw if cached_ type does not match expected, otherwise no-op.
@@ -1338,6 +1386,7 @@ class array_scope {
     friend class decoder;
     friend class item_proxy;
     decoder* dec_;
+    decoder::scope_id scope_id_ = decoder::invalid_scope_id;
     bool     exited_ = false;
     bool     indefinite_ = false;
     mutable bool     size_known_ = false;
@@ -1346,15 +1395,15 @@ class array_scope {
     /** Entered parent levels owned by a chained item_proxy. */
     std::shared_ptr<decoder::chain_segment> parent_chain_;
 
-    explicit array_scope(decoder& d) noexcept
-        : dec_(&d)
+    array_scope(decoder& d, decoder::scope_id sid) noexcept
+        : dec_(&d), scope_id_(sid)
         , indefinite_(d.array_indefinite_)
         , size_known_(!indefinite_)
         , count_(indefinite_ ? 0 : static_cast<size_t>(d.array_count_)) {}
 
-    array_scope(decoder& d,
+    array_scope(decoder& d, decoder::scope_id sid,
                 std::shared_ptr<decoder::chain_segment> parent_chain) noexcept
-        : dec_(&d)
+        : dec_(&d), scope_id_(sid)
         , indefinite_(d.array_indefinite_)
         , size_known_(!indefinite_)
         , count_(indefinite_ ? 0 : static_cast<size_t>(d.array_count_))
@@ -1430,10 +1479,10 @@ public:
 inline map_scope decoder::map() {
     if (top_set_) throw error(errc::close_mismatch);
     if (finished_) throw error(errc::no_more_items);
-    enter_map();
+    const scope_id id = enter_map();
     top_set_ = true;
     top_map_ = true;
-    map_scope ms{*this};
+    map_scope ms{*this, id};
     if (force_prefetch_)
         ms.prefetch();
     return ms;
@@ -1442,10 +1491,10 @@ inline map_scope decoder::map() {
 inline array_scope decoder::array() {
     if (top_set_) throw error(errc::close_mismatch);
     if (finished_) throw error(errc::no_more_items);
-    enter_array();
+    const scope_id id = enter_array();
     top_set_ = true;
     top_map_ = false;
-    return array_scope{*this};
+    return array_scope{*this, id};
 }
 
 inline decoded_item decoder::v_get_next() {
@@ -1473,25 +1522,31 @@ inline decoded_item decoder::get_next() {
 // ── map_scope ──
 
 inline map_scope::~map_scope() {
-    if (dec_ && !exited_ && !dec_->finished_ && dec_->map_depth_ > 0) {
+    if (dec_ && !exited_ && !dec_->finished_ && dec_->map_depth_ > 0 &&
+        dec_->current_scope_id() == scope_id_) {
         try { dec_->exit_map(); } catch (...) {}
     }
 }
 
 inline map_scope::map_scope(map_scope&& o) noexcept
-    : dec_(o.dec_), exited_(o.exited_), last_label_(std::move(o.last_label_))
+    : dec_(o.dec_), scope_id_(o.scope_id_), exited_(o.exited_)
+    , last_label_(std::move(o.last_label_))
     , cache_(std::move(o.cache_)), int_cache_(std::move(o.int_cache_))
     , int_label_types_(std::move(o.int_label_types_))
     , duplicate_text_keys_(std::move(o.duplicate_text_keys_))
     , duplicate_int_keys_(std::move(o.duplicate_int_keys_))
     , prefetched_(o.prefetched_), prefetch_error_(o.prefetch_error_)
     , parent_chain_(std::move(o.parent_chain_))
-    { o.dec_ = nullptr; }
+    { o.dec_ = nullptr; o.scope_id_ = decoder::invalid_scope_id; }
 
 inline map_scope& map_scope::operator=(map_scope&& o) noexcept {
     if (this != &o) {
-        if (dec_ && !exited_) { try { dec_->exit_map(); } catch (...) {} }
-        dec_ = o.dec_; exited_ = o.exited_; last_label_ = std::move(o.last_label_);
+        if (dec_ && !exited_ && !dec_->finished_ && dec_->map_depth_ > 0 &&
+            dec_->current_scope_id() == scope_id_) {
+            try { dec_->exit_map(); } catch (...) {}
+        }
+        dec_ = o.dec_; scope_id_ = o.scope_id_; exited_ = o.exited_;
+        last_label_ = std::move(o.last_label_);
         cache_           = std::move(o.cache_);
         int_cache_       = std::move(o.int_cache_);
         int_label_types_ = std::move(o.int_label_types_);
@@ -1501,6 +1556,7 @@ inline map_scope& map_scope::operator=(map_scope&& o) noexcept {
         prefetch_error_  = o.prefetch_error_;
         parent_chain_    = std::move(o.parent_chain_);
         o.dec_ = nullptr;
+        o.scope_id_ = decoder::invalid_scope_id;
     }
     return *this;
 }
@@ -1541,6 +1597,7 @@ inline QCBORError map_scope::prefetch_cb(void* ctx, const QCBORItem* item) {
 
 inline void map_scope::prefetch() {
     if (prefetched_) return;
+    dec_->require_current_scope(scope_id_);
     prefetched_ = true;
 
     // Use GetItemsInMapWithCallback with an empty item list so the
@@ -1569,20 +1626,21 @@ inline item_proxy map_scope::operator[](std::string_view key) {
     if (prefetched_) {
         auto it = cache_.find(last_label_);
         if (it != cache_.end())
-            return item_proxy{*dec_, it->second, last_label_};
+            return item_proxy{*dec_, it->second, last_label_, scope_id_};
         // Key confirmed absent in prefetched map: return a sentinel
         // proxy with has_cached_=true, type=none so any attempt to
         // extract a value throws LABEL_NOT_FOUND without touching QCBOR.
         decoded_item di{};
-        return item_proxy{*dec_, di, last_label_};
+        return item_proxy{*dec_, di, last_label_, scope_id_};
     }
     if (key.empty() || key.find('\0') != std::string_view::npos) {
         // SZ APIs cannot express an empty or embedded-NUL text label.
         // Resolve eagerly with the length-aware lookup so scalar getters
         // work; as_map()/as_array() reject such labels explicitly.
-        return item_proxy{*dec_, dec_->lookup_text_item(key), last_label_};
+        dec_->require_current_scope(scope_id_);
+        return item_proxy{*dec_, dec_->lookup_text_item(key), last_label_, scope_id_};
     }
-    return item_proxy{*dec_, last_label_, false, 0};
+    return item_proxy{*dec_, last_label_, false, 0, scope_id_};
 }
 
 inline item_proxy map_scope::operator[](int64_t key) {
@@ -1593,14 +1651,14 @@ inline item_proxy map_scope::operator[](int64_t key) {
         for (size_t i = 0; i < int_cache_.size(); ++i) {
             if (int_label_types_[i] == QCBOR_TYPE_INT64 &&
                 int_cache_[i].first == key)
-                return item_proxy{*dec_, int_cache_[i].second, key};
+                return item_proxy{*dec_, int_cache_[i].second, key, scope_id_};
         }
         // Key confirmed absent in prefetched map: return a sentinel
         // proxy with has_cached_=true, type=none.
         decoded_item di{};
-        return item_proxy{*dec_, di, key};
+        return item_proxy{*dec_, di, key, scope_id_};
     }
-    return item_proxy{*dec_, {}, true, key};
+    return item_proxy{*dec_, {}, true, key, scope_id_};
 }
 
 inline item_proxy map_scope::operator[](const char* key) {
@@ -1651,7 +1709,7 @@ inline std::optional<item_proxy> map_scope::find(std::string_view key) {
         throw error(errc::duplicate_label);
     auto it = cache_.find(std::string(key));
     if (it == cache_.end()) return std::nullopt;
-    return item_proxy{*dec_, it->second, std::string(it->first)};
+    return item_proxy{*dec_, it->second, std::string(it->first), scope_id_};
 }
 
 inline std::optional<item_proxy> map_scope::find(int64_t key) {
@@ -1662,7 +1720,7 @@ inline std::optional<item_proxy> map_scope::find(int64_t key) {
     for (size_t i = 0; i < int_cache_.size(); ++i) {
         if (int_label_types_[i] == QCBOR_TYPE_INT64 &&
             int_cache_[i].first == key)
-            return item_proxy{*dec_, int_cache_[i].second, key};
+            return item_proxy{*dec_, int_cache_[i].second, key, scope_id_};
     }
     return std::nullopt;
 }
@@ -1696,6 +1754,7 @@ inline std::error_code map_scope::get_items(
         std::vector<decoded_item>& out) {
     out.clear();
     if (specs.empty()) return {};
+    dec_->require_current_scope(scope_id_);
     out.reserve(specs.size());
 
     std::vector<QCBORItem> items(specs.size() + 1);
@@ -1727,25 +1786,31 @@ inline std::error_code map_scope::get_items(
 // ── array_scope ──
 
 inline array_scope::~array_scope() {
-    if (dec_ && !exited_ && !dec_->finished_ && dec_->array_depth_ > 0) {
+    if (dec_ && !exited_ && !dec_->finished_ && dec_->array_depth_ > 0 &&
+        dec_->current_scope_id() == scope_id_) {
         try { dec_->exit_array(); } catch (...) {}
     }
 }
 
 inline array_scope::array_scope(array_scope&& o) noexcept
-    : dec_(o.dec_), exited_(o.exited_)
+    : dec_(o.dec_), scope_id_(o.scope_id_), exited_(o.exited_)
     , indefinite_(o.indefinite_), size_known_(o.size_known_)
     , count_(o.count_), consumed_(o.consumed_)
-    , parent_chain_(std::move(o.parent_chain_)) { o.dec_ = nullptr; }
+    , parent_chain_(std::move(o.parent_chain_))
+    { o.dec_ = nullptr; o.scope_id_ = decoder::invalid_scope_id; }
 
 inline array_scope& array_scope::operator=(array_scope&& o) noexcept {
     if (this != &o) {
-        if (dec_ && !exited_) { try { dec_->exit_array(); } catch (...) {} }
-        dec_ = o.dec_; exited_ = o.exited_;
+        if (dec_ && !exited_ && !dec_->finished_ && dec_->array_depth_ > 0 &&
+            dec_->current_scope_id() == scope_id_) {
+            try { dec_->exit_array(); } catch (...) {}
+        }
+        dec_ = o.dec_; scope_id_ = o.scope_id_; exited_ = o.exited_;
         indefinite_ = o.indefinite_; size_known_ = o.size_known_;
         count_ = o.count_; consumed_ = o.consumed_;
         parent_chain_ = std::move(o.parent_chain_);
         o.dec_ = nullptr;
+        o.scope_id_ = decoder::invalid_scope_id;
     }
     return *this;
 }
@@ -1783,6 +1848,7 @@ inline bool array_scope::done() const {
 //   Use PeekNext (returns QCBORError) not VPeekNext (sets uLastError).
 
 inline item_proxy array_scope::next() {
+    dec_->require_current_scope(scope_id_);
     QCBORItem peek;
     QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &peek);
     if (e != QCBOR_SUCCESS) {
@@ -1794,12 +1860,12 @@ inline item_proxy array_scope::next() {
     if (peek.uDataType == QCBOR_TYPE_MAP || peek.uDataType == QCBOR_TYPE_ARRAY) {
         // Container: bare proxy. as_map()/as_array() call Enter* to consume header.
         ++consumed_;
-        return item_proxy{*dec_};
+        return item_proxy{*dec_, scope_id_};
     }
     // Scalar: VGetNext consumes + cache for getters.
     decoded_item di = dec_->v_get_next();
     ++consumed_;
-    return item_proxy{*dec_, di};
+    return item_proxy{*dec_, di, scope_id_};
 }
 
 // ── item_proxy implicit conversions ──
@@ -1952,6 +2018,7 @@ inline double item_proxy::loose_f64(const decoded_item& di, decoder& dec) {
 }
 
 inline decoded_item item_proxy::fetch_item() const {
+    dec_->require_current_scope(scope_id_);
     // A context already in error must not consume another item; this mirrors
     // the entry check of the QCBOR Convert* functions this replaced.
     if (dec_->ctx_.uLastError != QCBOR_SUCCESS) {
@@ -2013,6 +2080,7 @@ inline uint64_t item_proxy::as_uint64() const {
 
 inline std::string_view item_proxy::as_string() const {
     if (has_cached_) { check_cache_type(cbor_type::text_string); return cached_.value.text; }
+    dec_->require_current_scope(scope_id_);
     UsefulBufC text{nullptr, 0};
     if (is_int_label_) {
         QCBORDecode_GetTextStringInMapN(dec_->raw_ctx(), int_label_, &text);
@@ -2027,6 +2095,7 @@ inline std::string_view item_proxy::as_string() const {
 
 inline const_byte_span item_proxy::as_bytes() const {
     if (has_cached_) { check_cache_type(cbor_type::byte_string); return cached_.value.bytes; }
+    dec_->require_current_scope(scope_id_);
     UsefulBufC bytes{nullptr, 0};
     if (is_int_label_) {
         QCBORDecode_GetByteStringInMapN(dec_->raw_ctx(), int_label_, &bytes);
@@ -2050,6 +2119,7 @@ inline double item_proxy::as_double() const {
 
 inline bool item_proxy::as_bool() const {
     if (has_cached_) { check_cache_type(cbor_type::true_v); return cached_.value.bool_val; }
+    dec_->require_current_scope(scope_id_);
     bool v = false;
     if (is_int_label_) {
         QCBORDecode_GetBoolInMapN(dec_->raw_ctx(), int_label_, &v);
@@ -2068,6 +2138,7 @@ inline map_scope item_proxy::as_map() {
     if (is_special_text_key())
         throw error(errc::unexpected_type,
                     "empty or NUL-containing text key cannot be entered as a container");
+    dec_->require_current_scope(scope_id_);
     const bool chained = static_cast<bool>(chain_);
     if (is_int_label_) {
         QCBORDecode_EnterMapFromMapN(dec_->raw_ctx(), int_label_);
@@ -2078,7 +2149,9 @@ inline map_scope item_proxy::as_map() {
     }
     dec_->auto_rewind_check();
     dec_->map_depth_++;
-    map_scope ms = chained ? map_scope{*dec_, chain_} : map_scope{*dec_};
+    const decoder::scope_id child_id = dec_->push_scope();
+    map_scope ms = chained ? map_scope{*dec_, child_id, chain_}
+                           : map_scope{*dec_, child_id};
     if (dec_->force_prefetch_)
         ms.prefetch();
     return ms;
@@ -2088,6 +2161,7 @@ inline array_scope item_proxy::as_array() {
     if (is_special_text_key())
         throw error(errc::unexpected_type,
                     "empty or NUL-containing text key cannot be entered as a container");
+    dec_->require_current_scope(scope_id_);
     const bool chained = static_cast<bool>(chain_);
     QCBORItem item{};
     if (is_int_label_) {
@@ -2111,7 +2185,9 @@ inline array_scope item_proxy::as_array() {
     dec_->array_depth_++;
     dec_->array_count_ = item.val.uCount;
     dec_->array_indefinite_ = (item.val.uCount == UINT16_MAX);
-    array_scope as = chained ? array_scope{*dec_, chain_} : array_scope{*dec_};
+    const decoder::scope_id child_id = dec_->push_scope();
+    array_scope as = chained ? array_scope{*dec_, child_id, chain_}
+                             : array_scope{*dec_, child_id};
     return as;
 }
 
@@ -2200,6 +2276,7 @@ inline std::string_view item_proxy::fn_name(tag_requirement tag_req) const { \
         } \
         return cached_.value.text; \
     } \
+    dec_->require_current_scope(scope_id_); \
     UsefulBufC result{nullptr, 0}; \
     if (is_int_label_) { \
         spiffy_fn##InMapN(dec_->raw_ctx(), int_label_, static_cast<uint8_t>(tag_req), &result); \
@@ -2240,6 +2317,7 @@ inline int64_t item_proxy::fn_name(tag_requirement tag_req) const { \
         } \
         return cached_epoch_value(cached_, *dec_); \
     } \
+    dec_->require_current_scope(scope_id_); \
     int64_t result = 0; \
     if (is_int_label_) { \
         spiffy_fn##InMapN(dec_->raw_ctx(), int_label_, static_cast<uint8_t>(tag_req), &result); \
@@ -2295,6 +2373,7 @@ inline const_byte_span item_proxy::as_bignum() const {
         return cached_.value.bytes;
     }
     // Map-path fallback: use QCBOR Spiffy.
+    dec_->require_current_scope(scope_id_);
     UsefulBufC result{nullptr, 0};
     bool is_negative = false;
     if (is_int_label_) {
@@ -2337,6 +2416,7 @@ inline exp_and_mantissa item_proxy::as_decimal_fraction(tag_requirement tag_req)
     // QCBOR's decimal-fraction path can report a missing label as
     // UNEXPECTED_TYPE (61); probe the label first so it stays
     // LABEL_NOT_FOUND (68) like the other lazy getters.
+    dec_->require_current_scope(scope_id_);
     if (is_int_label_ || has_text_label_)
         (void)type();
     // Map-path fallback: use QCBOR Spiffy.
@@ -2377,6 +2457,7 @@ inline exp_and_mantissa item_proxy::as_bigfloat(tag_requirement tag_req) const {
         return cached_.value.exp_mantissa;
     }
     // Map-path fallback: use QCBOR Spiffy.
+    dec_->require_current_scope(scope_id_);
     int64_t mantissa = 0, exponent = 0;
     if (is_int_label_) {
         QCBORDecode_GetBigFloatInMapN(dec_->raw_ctx(), int_label_,
@@ -2415,6 +2496,7 @@ inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requiremen
     }
     UsefulBufC result{nullptr, 0};
     bool is_tag257 = false;
+    dec_->require_current_scope(scope_id_);
     if (is_int_label_) {
         QCBORDecode_GetMIMEMessageInMapN(dec_->raw_ctx(), int_label_, static_cast<uint8_t>(tag_req), &result, &is_tag257);
     } else if (has_text_label_) {
@@ -2442,6 +2524,7 @@ inline const_byte_span item_proxy::as_uuid(tag_requirement tag_req) const {
         return cached_.value.bytes;
     }
     UsefulBufC result{nullptr, 0};
+    dec_->require_current_scope(scope_id_);
     if (is_int_label_) {
         QCBORDecode_GetBinaryUUIDInMapN(dec_->raw_ctx(), int_label_, static_cast<uint8_t>(tag_req), &result);
     } else if (has_text_label_) {
@@ -2463,6 +2546,7 @@ inline cbor_type item_proxy::type() const {
     if (has_cached_)
         return cached_.type;
 
+    dec_->require_current_scope(scope_id_);
     if (is_int_label_ || has_text_label_) {
         QCBORItem item;
         if (is_int_label_) {
@@ -2567,6 +2651,7 @@ inline bool item_proxy::is_tag() const {
     if (has_cached_)
         return tag_status_of(cached_, dec_->raw_ctx()).has_tag;
 
+    dec_->require_current_scope(scope_id_);
     QCBORItem item{};
     if (is_int_label_) {
         QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
@@ -2599,6 +2684,7 @@ inline item_proxy item_proxy::enter_child(bool int_subkey, int64_t ikey,
     if (is_special_text_key())
         throw error(errc::unexpected_type,
                     "empty or NUL-containing text key cannot be entered as a container");
+    dec_->require_current_scope(scope_id_);
     if (is_int_label_) {
         QCBORDecode_EnterMapFromMapN(dec_->raw_ctx(), int_label_);
     } else if (has_text_label_) {
@@ -2611,15 +2697,16 @@ inline item_proxy item_proxy::enter_child(bool int_subkey, int64_t ikey,
         throw error(static_cast<errc>(e));
 
     dec_->map_depth_++;
-    auto seg = std::make_shared<decoder::chain_segment>(chain_, *dec_);
+    const decoder::scope_id child_id = dec_->push_scope();
+    auto seg = std::make_shared<decoder::chain_segment>(chain_, *dec_, child_id);
     // If the rewind check throws, seg unwinds the just-entered level.
     dec_->auto_rewind_check();
 
     item_proxy p = int_subkey
-        ? item_proxy{*dec_, {}, true, ikey}
-        : item_proxy{*dec_, std::string(skey), false, 0};
+        ? item_proxy{*dec_, {}, true, ikey, child_id}
+        : item_proxy{*dec_, std::string(skey), false, 0, child_id};
     if (!int_subkey && (skey.empty() || skey.find('\0') != std::string_view::npos)) {
-        p = item_proxy{*dec_, dec_->lookup_text_item(skey), std::string(skey)};
+        p = item_proxy{*dec_, dec_->lookup_text_item(skey), std::string(skey), child_id};
     }
     p.chain_ = std::move(seg);
     return p;
@@ -2646,6 +2733,8 @@ inline bool item_proxy::is_resolved() const noexcept {
 inline void item_proxy::resolve() {
     if (has_cached_) return;
 
+    if (is_int_label_ || has_text_label_)
+        dec_->require_current_scope(scope_id_);
     QCBORItem item;
     if (is_int_label_) {
         QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
