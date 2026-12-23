@@ -30,6 +30,7 @@ class dynamic_encoder {
     template<typename Enc> friend class basic_key_proxy;
     template<typename Enc> friend class basic_map_builder;
     template<typename Enc> friend class basic_array_builder;
+    template<typename Enc> friend struct detail::owned_map_chain;
 
     std::vector<uint8_t> ops_;   // recorded operations
     std::vector<uint8_t> buf_;   // final encoded output

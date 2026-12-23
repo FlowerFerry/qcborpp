@@ -17,6 +17,7 @@
 #include <cstring>
 #include <chrono>
 #include <cassert>
+#include <memory>
 
 namespace qcborpp {
 
@@ -238,6 +239,29 @@ inline void record_bytes_ref(std::vector<uint8_t>& buf, const_byte_span b) {
     buf.insert(buf.end(), ltmp, ltmp + 4);
 }
 
+/** Ownership chain for maps opened by chained basic_key_proxy subscripts.
+ *  Each node closes its map and releases one key_proxy depth count when the
+ *  last proxy/builder sharing it is destroyed.  Child nodes are destroyed
+ *  before their parent member, so nested maps close innermost first. */
+template<typename Enc>
+struct owned_map_chain {
+    Enc* enc = nullptr;
+    std::shared_ptr<owned_map_chain> parent;
+
+    owned_map_chain(Enc& e, std::shared_ptr<owned_map_chain> p = {}) noexcept
+        : enc(&e), parent(std::move(p)) {}
+
+    ~owned_map_chain() {
+        if (enc) {
+            enc->close_map_noexcept();
+            enc->dec_proxy_map_depth();
+        }
+    }
+
+    owned_map_chain(const owned_map_chain&) = delete;
+    owned_map_chain& operator=(const owned_map_chain&) = delete;
+};
+
 } // namespace detail
 
 // ============================================================================
@@ -251,25 +275,43 @@ class basic_tagged_key_proxy {
     friend class basic_key_proxy<Enc>;
     Enc* enc_;
     uint64_t tag_;
+    std::shared_ptr<detail::owned_map_chain<Enc>> owned_;
 
-    explicit basic_tagged_key_proxy(Enc& e, uint64_t tag) noexcept
-        : enc_(&e), tag_(tag) {}
+    basic_tagged_key_proxy(Enc& e, uint64_t tag,
+                           std::shared_ptr<detail::owned_map_chain<Enc>> owned = {}) noexcept
+        : enc_(&e), tag_(tag), owned_(std::move(owned)) {}
+
+    void release_owned() noexcept { owned_.reset(); }
 
 public:
-    void operator=(int64_t v)          { enc_->add_tag(tag_); enc_->add_int64(v); }
-    void operator=(int v)              { enc_->add_tag(tag_); enc_->add_int64(static_cast<int64_t>(v)); }
-    void operator=(unsigned int v)     { enc_->add_tag(tag_); enc_->add_uint64(static_cast<uint64_t>(v)); }
-    void operator=(uint64_t v)         { enc_->add_tag(tag_); enc_->add_uint64(v); }
-    void operator=(std::string_view v) { enc_->add_tag(tag_); enc_->add_text(v); }
-    void operator=(const char* v)      { enc_->add_tag(tag_); enc_->add_text(v); }
-    void operator=(double v)           { enc_->add_tag(tag_); enc_->add_double(v); }
-    void operator=(float v)            { enc_->add_tag(tag_); enc_->add_double(static_cast<double>(v)); }
-    void operator=(bool v)             { enc_->add_tag(tag_); enc_->add_bool(v); }
-    void operator=(std::nullptr_t)     { enc_->add_tag(tag_); enc_->add_null(); }
-    void operator=(const_byte_span v)  { enc_->add_tag(tag_); enc_->add_bytes(v); }
+    void operator=(int64_t v)          { enc_->add_tag(tag_); enc_->add_int64(v); release_owned(); }
+    void operator=(int v)              { enc_->add_tag(tag_); enc_->add_int64(static_cast<int64_t>(v)); release_owned(); }
+    void operator=(unsigned int v)     { enc_->add_tag(tag_); enc_->add_uint64(static_cast<uint64_t>(v)); release_owned(); }
+    void operator=(uint64_t v)         { enc_->add_tag(tag_); enc_->add_uint64(v); release_owned(); }
+    void operator=(std::string_view v) { enc_->add_tag(tag_); enc_->add_text(v); release_owned(); }
+    void operator=(const char* v)      { enc_->add_tag(tag_); enc_->add_text(v); release_owned(); }
+    void operator=(double v)           { enc_->add_tag(tag_); enc_->add_double(v); release_owned(); }
+    void operator=(float v)            { enc_->add_tag(tag_); enc_->add_double(static_cast<double>(v)); release_owned(); }
+    void operator=(bool v)             { enc_->add_tag(tag_); enc_->add_bool(v); release_owned(); }
+    void operator=(std::nullptr_t)     { enc_->add_tag(tag_); enc_->add_null(); release_owned(); }
+    void operator=(const_byte_span v)  { enc_->add_tag(tag_); enc_->add_bytes(v); release_owned(); }
 
-    basic_map_builder<Enc> map()       { enc_->add_tag(tag_); enc_->open_map();  return basic_map_builder<Enc>{*enc_}; }
-    basic_array_builder<Enc> array()   { enc_->add_tag(tag_); enc_->open_array();return basic_array_builder<Enc>{*enc_}; }
+    basic_map_builder<Enc> map() {
+        auto chain = owned_;
+        enc_->add_tag(tag_);
+        enc_->open_map();
+        basic_map_builder<Enc> b{*enc_, std::move(chain)};
+        owned_.reset();
+        return b;
+    }
+    basic_array_builder<Enc> array() {
+        auto chain = owned_;
+        enc_->add_tag(tag_);
+        enc_->open_array();
+        basic_array_builder<Enc> b{*enc_, std::move(chain)};
+        owned_.reset();
+        return b;
+    }
 };
 
 // ============================================================================
@@ -283,17 +325,16 @@ template<typename Enc>
 class basic_key_proxy {
     friend class basic_map_builder<Enc>;
     Enc* enc_;
-    bool owns_map_;
-    bool closed_ = false;
+    std::shared_ptr<detail::owned_map_chain<Enc>> owned_;
 
-    basic_key_proxy(Enc& e, bool owns_map = false) noexcept
-        : enc_(&e), owns_map_(owns_map) {}
+    basic_key_proxy(Enc& e,
+                    std::shared_ptr<detail::owned_map_chain<Enc>> owned = {}) noexcept
+        : enc_(&e), owned_(std::move(owned)) {}
 
-    void close_if_owns();
-    void close_if_owns_noexcept() noexcept;
+    void release_owned() noexcept { owned_.reset(); }
 
 public:
-    ~basic_key_proxy();
+    ~basic_key_proxy() = default;
     basic_key_proxy(basic_key_proxy&& o) noexcept;
     basic_key_proxy& operator=(basic_key_proxy&& o) noexcept;
     basic_key_proxy(const basic_key_proxy&) = delete;
@@ -328,10 +369,7 @@ public:
     void operator=(std::chrono::duration<Rep, Period> d);
 
     /** @brief  Wrap the next value with a CBOR tag. Use as: m["key"].tag(1) = 1234; */
-    basic_tagged_key_proxy<Enc> tag(uint64_t n) {
-        close_if_owns();
-        return basic_tagged_key_proxy<Enc>(*enc_, n);
-    }
+    basic_tagged_key_proxy<Enc> tag(uint64_t n);
 
     /** @brief  Open a nested map as the value for this key. */
     basic_map_builder<Enc>   map();
@@ -361,8 +399,14 @@ class basic_map_builder {
     friend class basic_array_builder<Enc>;
     Enc* enc_;
     bool closed_ = false;
+    int  base_proxy_depth_ = 0;
+    std::shared_ptr<detail::owned_map_chain<Enc>> owned_;
 
-    explicit basic_map_builder(Enc& e) noexcept : enc_(&e) {}
+    explicit basic_map_builder(Enc& e,
+            std::shared_ptr<detail::owned_map_chain<Enc>> owned = {}) noexcept
+        : enc_(&e), base_proxy_depth_(e.proxy_map_depth()), owned_(std::move(owned)) {}
+
+    void check_no_pending_key_proxy() const;
 
 public:
     ~basic_map_builder();
@@ -420,8 +464,11 @@ class basic_array_builder {
     friend class basic_map_builder<Enc>;
     Enc* enc_;
     bool closed_ = false;
+    std::shared_ptr<detail::owned_map_chain<Enc>> owned_;
 
-    explicit basic_array_builder(Enc& e) noexcept : enc_(&e) {}
+    explicit basic_array_builder(Enc& e,
+            std::shared_ptr<detail::owned_map_chain<Enc>> owned = {}) noexcept
+        : enc_(&e), owned_(std::move(owned)) {}
 
 public:
     ~basic_array_builder();
@@ -470,6 +517,7 @@ class encoder {
     template<typename Enc> friend class basic_key_proxy;
     template<typename Enc> friend class basic_map_builder;
     template<typename Enc> friend class basic_array_builder;
+    template<typename Enc> friend struct detail::owned_map_chain;
     friend class dynamic_encoder;
 
     QCBOREncodeContext  ctx_{};
@@ -903,141 +951,134 @@ public:
 // ============================================================================
 
 template<typename Enc>
-inline void basic_key_proxy<Enc>::close_if_owns() {
-    if (owns_map_ && !closed_) {
-        enc_->close_map();
-        enc_->dec_proxy_map_depth();
-        closed_ = true;
-    }
-}
-
-template<typename Enc>
-inline void basic_key_proxy<Enc>::close_if_owns_noexcept() noexcept {
-    if (owns_map_ && !closed_) {
-        enc_->close_map_noexcept();
-        enc_->dec_proxy_map_depth();
-        closed_ = true;
-    }
-}
-
-template<typename Enc>
-inline basic_key_proxy<Enc>::~basic_key_proxy() { close_if_owns_noexcept(); }
-
-template<typename Enc>
 inline basic_key_proxy<Enc>::basic_key_proxy(basic_key_proxy&& o) noexcept
-    : enc_(o.enc_), owns_map_(o.owns_map_), closed_(o.closed_)
-{ o.closed_ = true; }
+    : enc_(o.enc_), owned_(std::move(o.owned_))
+{ o.enc_ = nullptr; }
 
 template<typename Enc>
 inline basic_key_proxy<Enc>& basic_key_proxy<Enc>::operator=(basic_key_proxy&& o) noexcept {
     if (this != &o) {
-        close_if_owns_noexcept();
-        enc_ = o.enc_; owns_map_ = o.owns_map_; closed_ = o.closed_;
-        o.closed_ = true;
+        owned_.reset();
+        enc_ = o.enc_;
+        owned_ = std::move(o.owned_);
+        o.enc_ = nullptr;
     }
     return *this;
 }
 
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(int64_t v) {
-    close_if_owns();
     enc_->add_int64(v);
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(int v) {
-    close_if_owns();
     enc_->add_int64(static_cast<int64_t>(v));
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(unsigned int v) {
-    close_if_owns();
     enc_->add_uint64(static_cast<uint64_t>(v));
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(uint64_t v) {
-    close_if_owns();
     enc_->add_uint64(v);
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(std::string_view v) {
-    close_if_owns();
     enc_->add_text(v);
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(const char* v) {
-    close_if_owns();
     enc_->add_text(v);
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(double v) {
-    close_if_owns();
     enc_->add_double(v);
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(float v) {
-    close_if_owns();
     enc_->add_double(static_cast<double>(v));
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(bool v) {
-    close_if_owns();
     enc_->add_bool(v);
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(std::nullptr_t) {
-    close_if_owns();
     enc_->add_null();
+    release_owned();
 }
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(const_byte_span v) {
-    close_if_owns();
     enc_->add_bytes(v);
+    release_owned();
 }
 
 template<typename Enc>
 inline void basic_key_proxy<Enc>::operator=(std::chrono::system_clock::time_point tp) {
-    close_if_owns();
     enc_->add_date(tp);
+    release_owned();
 }
 
 template<typename Enc>
 template<typename Rep, typename Period>
 inline void basic_key_proxy<Enc>::operator=(std::chrono::duration<Rep, Period> d) {
-    close_if_owns();
     enc_->add_days(d);
+    release_owned();
+}
+
+template<typename Enc>
+inline basic_tagged_key_proxy<Enc> basic_key_proxy<Enc>::tag(uint64_t n) {
+    auto chain = owned_;
+    owned_.reset();
+    return basic_tagged_key_proxy<Enc>(*enc_, n, std::move(chain));
 }
 
 template<typename Enc>
 inline basic_map_builder<Enc> basic_key_proxy<Enc>::map() {
-    close_if_owns();
+    auto chain = owned_;
     enc_->open_map();
-    return basic_map_builder<Enc>{*enc_};
+    basic_map_builder<Enc> b{*enc_, std::move(chain)};
+    owned_.reset();
+    return b;
 }
 
 template<typename Enc>
 inline basic_array_builder<Enc> basic_key_proxy<Enc>::array() {
-    close_if_owns();
+    auto chain = owned_;
     enc_->open_array();
-    return basic_array_builder<Enc>{*enc_};
+    basic_array_builder<Enc> b{*enc_, std::move(chain)};
+    owned_.reset();
+    return b;
 }
 
 template<typename Enc>
 inline basic_key_proxy<Enc> basic_key_proxy<Enc>::operator[](std::string_view subkey) {
-    close_if_owns();
-    owns_map_ = true;
+    auto parent = owned_;
     enc_->open_map();
-    enc_->add_text(subkey);
+    auto node = std::make_shared<detail::owned_map_chain<Enc>>(*enc_, std::move(parent));
+    owned_ = node;
     enc_->inc_proxy_map_depth();
-    return basic_key_proxy<Enc>{*enc_, false};
+    enc_->add_text(subkey);
+    return basic_key_proxy<Enc>{*enc_, std::move(node)};
 }
 template<typename Enc>
 inline basic_key_proxy<Enc> basic_key_proxy<Enc>::operator[](int64_t subkey) {
-    close_if_owns();
-    owns_map_ = true;
+    auto parent = owned_;
     enc_->open_map();
-    enc_->add_int64(subkey);
+    auto node = std::make_shared<detail::owned_map_chain<Enc>>(*enc_, std::move(parent));
+    owned_ = node;
     enc_->inc_proxy_map_depth();
-    return basic_key_proxy<Enc>{*enc_, false};
+    enc_->add_int64(subkey);
+    return basic_key_proxy<Enc>{*enc_, std::move(node)};
 }
 template<typename Enc>
 inline basic_key_proxy<Enc> basic_key_proxy<Enc>::operator[](const char* subkey) {
@@ -1057,32 +1098,41 @@ inline basic_map_builder<Enc>::~basic_map_builder() {
 
 template<typename Enc>
 inline basic_map_builder<Enc>::basic_map_builder(basic_map_builder&& o) noexcept
-    : enc_(o.enc_), closed_(o.closed_) { o.enc_ = nullptr; }
+    : enc_(o.enc_), closed_(o.closed_), base_proxy_depth_(o.base_proxy_depth_),
+      owned_(std::move(o.owned_))
+{ o.enc_ = nullptr; }
 
 template<typename Enc>
 inline basic_map_builder<Enc>& basic_map_builder<Enc>::operator=(basic_map_builder&& o) noexcept {
     if (this != &o) {
         if (enc_ && !closed_) { enc_->close_map_noexcept(); }
-        enc_ = o.enc_; closed_ = o.closed_; o.enc_ = nullptr;
+        owned_.reset();
+        enc_ = o.enc_;
+        closed_ = o.closed_;
+        base_proxy_depth_ = o.base_proxy_depth_;
+        owned_ = std::move(o.owned_);
+        o.enc_ = nullptr;
     }
     return *this;
 }
 
 template<typename Enc>
-inline basic_key_proxy<Enc> basic_map_builder<Enc>::operator[](std::string_view key) {
-    if (enc_->proxy_map_depth() > 0)
+inline void basic_map_builder<Enc>::check_no_pending_key_proxy() const {
+    if (enc_->proxy_map_depth() > base_proxy_depth_)
         throw error(errc::close_mismatch,
-            "basic_map_builder::operator[]: a key_proxy owns an "
-            "unclosed nested map — finish or destroy its key_proxy first");
+            "basic_map_builder: a key_proxy owns an unclosed nested map — "
+            "finish or destroy its key_proxy first");
+}
+
+template<typename Enc>
+inline basic_key_proxy<Enc> basic_map_builder<Enc>::operator[](std::string_view key) {
+    check_no_pending_key_proxy();
     enc_->add_text(key);
     return basic_key_proxy<Enc>{*enc_};
 }
 template<typename Enc>
 inline basic_key_proxy<Enc> basic_map_builder<Enc>::operator[](int64_t key) {
-    if (enc_->proxy_map_depth() > 0)
-        throw error(errc::close_mismatch,
-            "basic_map_builder::operator[]: a key_proxy owns an "
-            "unclosed nested map — finish or destroy its key_proxy first");
+    check_no_pending_key_proxy();
     enc_->add_int64(key);
     return basic_key_proxy<Enc>{*enc_};
 }
@@ -1095,10 +1145,15 @@ inline basic_key_proxy<Enc> basic_map_builder<Enc>::operator[](const char* key) 
 
 template<typename Enc>
 inline void basic_map_builder<Enc>::merge(std::initializer_list<cbor_ref> items) {
-    for (auto& ref : items) {
+    // Validate the complete batch before any write so a malformed later
+    // element cannot leave earlier entries in the map.
+    for (const auto& ref : items) {
         if (!detail::valid_forced_map_pair(ref, false))
             throw error(errc::unexpected_type,
                         "merge() requires 2-element {key, value} pairs");
+    }
+    check_no_pending_key_proxy();
+    for (const auto& ref : items) {
         auto& k = ref.list_data()[0];
         auto& v = ref.list_data()[1];
         // Reuse the encoder's complete cbor_ref writer so every key and value
@@ -1162,13 +1217,18 @@ inline basic_array_builder<Enc>::~basic_array_builder() {
 
 template<typename Enc>
 inline basic_array_builder<Enc>::basic_array_builder(basic_array_builder&& o) noexcept
-    : enc_(o.enc_), closed_(o.closed_) { o.enc_ = nullptr; }
+    : enc_(o.enc_), closed_(o.closed_), owned_(std::move(o.owned_))
+{ o.enc_ = nullptr; }
 
 template<typename Enc>
 inline basic_array_builder<Enc>& basic_array_builder<Enc>::operator=(basic_array_builder&& o) noexcept {
     if (this != &o) {
         if (enc_ && !closed_) { enc_->close_array_noexcept(); }
-        enc_ = o.enc_; closed_ = o.closed_; o.enc_ = nullptr;
+        owned_.reset();
+        enc_ = o.enc_;
+        closed_ = o.closed_;
+        owned_ = std::move(o.owned_);
+        o.enc_ = nullptr;
     }
     return *this;
 }

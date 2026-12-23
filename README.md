@@ -615,8 +615,10 @@ m.merge({{"a", 1}, {"b", "hello"}, {"c", 3.14}});
 Each entry must be exactly a 2-element `{key, value}` pair. Keys may be any
 CBOR type; values use the same complete writer as the initializer-list
 constructor, including `uint64_t`, byte strings, chrono values, nested maps
-and arrays. Malformed entries throw `errc::unexpected_type` instead of being
-silently skipped.
+and arrays. The whole batch is validated before anything is written:
+malformed entries throw `errc::unexpected_type` instead of being skipped and
+leave the map unchanged. Like `operator[]`, initializer-list `merge()` also
+rejects an unclosed chained `key_proxy` with `errc::close_mismatch`.
 
 **Works with dynamic_encoder too:**
 
@@ -982,15 +984,25 @@ using dynamic_map_builder = basic_map_builder<dynamic_encoder>;
 | `operator[](int64_t)` | Nested map integer key access |
 | `operator[](const char*)` | Nested map C-string key access |
 
-> **Chaining rules** — When `operator[]` opens an implicit nested map for chaining (e.g. `m["a"]["b"] = 42`), it increments an internal `proxy_map_depth_` counter on the encoder. The counter is decremented when the innermost `key_proxy` destroys itself (RAII deferred-close).
+> **Chaining rules** — When `operator[]` opens an implicit nested map for chaining (e.g. `m["a"]["b"] = 42`), it increments an internal `proxy_map_depth_` counter on the encoder. Ownership of the opened map layers is carried by a shared chain: the last `key_proxy`, tagged proxy or builder holding it closes the layers innermost first. A stored `map()` / `array()` / `tag(...).map()` builder therefore keeps parent layers open until the builder closes its own child first.
 >
-> If a `key_proxy` with an unclosed implicit map (`depth > 0`) is still alive when `basic_map_builder::operator[]` is called, the builder **throws `error(errc::close_mismatch)` immediately** — preventing silent CBOR corruption. Normal one-shot chaining (`m["a"]["b"] = 42`) is unaffected because the temporary `key_proxy` objects are destroyed at the semicolon. Only holding a `key_proxy` across multiple builder operations triggers the guard.
+> If a `key_proxy` with an unclosed implicit map (`depth > base_proxy_depth_`) is still alive when `basic_map_builder::operator[]` or any `merge()` overload is called, the builder **throws `error(errc::close_mismatch)` immediately** — preventing silent CBOR corruption. Normal one-shot chaining (`m["a"]["b"] = 42`) is unaffected because the temporary `key_proxy` objects are destroyed at the semicolon. Only holding a `key_proxy` across multiple builder operations triggers the guard.
+>
+> **Example — chained builder (OK):**
+> ```cpp
+> auto m = enc.map();
+> {
+>     auto sub = m["a"]["b"].map();  // owns parents a (and child b)
+>     sub["v"] = 1;
+> }                                  // closes b, then a
+> m["k"] = 1;                        // legal after the builder is gone
+> ```
 >
 > **Example — BAD (throws):**
 > ```cpp
-> auto kp = m["outer"];      // depth = 0 (kp.owns_map_ = false)
+> auto kp = m["outer"];      // depth = 0
 > kp["inner"] = 100;          // depth = 1 — kp opened implicit map
-> m["other"] = 42;            // THROWS! — builder sees depth > 0
+> m["other"] = 42;            // THROWS! — builder sees depth > base depth
 > ```
 >
 > **Example — OK:**
