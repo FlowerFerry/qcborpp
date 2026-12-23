@@ -595,15 +595,18 @@ public:
      * @tparam T  Default value type (must match one of the get_or overloads).
      * @param  key    The string key to look up.
      * @param  def    Default value returned when key is absent.
-     * @return The value associated with key, or def.
+     * @return The value associated with key, or def.  The type follows the
+     *         item_proxy::get_or overload selected for def (int64_t for an
+     *         int default, std::string_view for a const char* or
+     *         std::string_view default).
      */
     /** @copydoc get_or(std::string_view,T) const */
     template<typename T>
-    T get_or(std::string_view key, T def) const;
+    auto get_or(std::string_view key, T def) const;
 
     /** @copydoc get_or(std::string_view,T) const */
     template<typename T>
-    T get_or(int64_t key, T def) const;
+    auto get_or(int64_t key, T def) const;
 
     /** @copydoc try_get(std::string_view) const */
     template<typename T>
@@ -897,6 +900,12 @@ public:
      * @brief  Extract the item as a string_view with default fallback.
      */
     std::string_view get_or(std::string_view default_val) const;
+
+    /**
+     * @brief  Extract the item as a string_view with a null-terminated
+     *         C string default fallback.
+     */
+    std::string_view get_or(const char* default_val) const;
 
     /**
      * @brief  Extract the item as double with default fallback.
@@ -1918,6 +1927,10 @@ inline std::string_view item_proxy::get_or(std::string_view default_val) const {
         }
         throw;
     }
+}
+
+inline std::string_view item_proxy::get_or(const char* default_val) const {
+    return get_or(std::string_view(default_val));
 }
 
 inline double item_proxy::get_or(double default_val) const {
@@ -2961,13 +2974,13 @@ inline std::error_code decoder::impl_get_items_in_map(
 // ============================================================================
 
 template<typename T>
-inline T map_scope::get_or(std::string_view key, T def) const {
+inline auto map_scope::get_or(std::string_view key, T def) const {
     auto& self = const_cast<map_scope&>(*this);
     return self[key].get_or(std::move(def));
 }
 
 template<typename T>
-inline T map_scope::get_or(int64_t key, T def) const {
+inline auto map_scope::get_or(int64_t key, T def) const {
     auto& self = const_cast<map_scope&>(*this);
     return self[key].get_or(std::move(def));
 }
