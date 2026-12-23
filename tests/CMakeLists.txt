@@ -67,6 +67,7 @@ add_executable(qcborpp_tests
     test_init_list.cpp
     test_decoder_convenience.cpp
     test_get_or_string_default.cpp
+    test_batch_get_items_limit.cpp
     test_decoder_tagged.cpp
     test_tagged_contract.cpp
     test_recoverable_errors.cpp

@@ -465,7 +465,13 @@ private:
     std::error_code impl_get_items_in_map(const std::vector<item_spec>& specs,
                                            std::vector<decoded_item>& out);
 
-    /** Private helper: convert item_spec vector to QCBORItem array (on stack for perf). */
+    /** Batch-decode labeled items from an already-entered map, querying in
+     *  chunks of at most 64 specs so QCBOR v1.2's 64-bit found-item bitmap
+     *  never sees an out-of-range shift. */
+    static std::error_code get_items_in_map_chunked(
+            QCBORDecodeContext* ctx,
+            const std::vector<item_spec>& specs,
+            std::vector<decoded_item>& out);
 };
 
 inline decoder::entered_map_token::~entered_map_token() {
@@ -1764,32 +1770,7 @@ inline std::error_code map_scope::get_items(
     out.clear();
     if (specs.empty()) return {};
     dec_->require_current_scope(scope_id_);
-    out.reserve(specs.size());
-
-    std::vector<QCBORItem> items(specs.size() + 1);
-    for (size_t i = 0; i < specs.size(); ++i) {
-        QCBORItem& qi = items[i];
-        memset(&qi, 0, sizeof(qi));
-        if (specs[i].is_int_label) {
-            qi.uLabelType = QCBOR_TYPE_INT64;
-            qi.label.int64 = specs[i].label_int;
-        } else if (specs[i].label_str) {
-            qi.uLabelType = QCBOR_TYPE_TEXT_STRING;
-            qi.label.string.ptr  = specs[i].label_str;
-            qi.label.string.len  = strlen(specs[i].label_str);
-        }
-        qi.uDataType = static_cast<uint8_t>(specs[i].type);
-    }
-
-    QCBORDecode_GetItemsInMap(dec_->raw_ctx(), items.data());
-    QCBORError err = QCBORDecode_GetError(dec_->raw_ctx());
-    if (err != QCBOR_SUCCESS)
-        return make_error_code(static_cast<errc>(err));
-
-    for (size_t i = 0; i < specs.size(); ++i)
-        out.push_back(decoder::convert_item(items[i]));
-
-    return {};
+    return decoder::get_items_in_map_chunked(dec_->raw_ctx(), specs, out);
 }
 
 // ── array_scope ──
@@ -2919,17 +2900,63 @@ inline std::error_code decoder::get_items_in_map(const std::vector<item_spec>& s
     return impl_get_items_in_map(specs, out);
 }
 
+inline std::error_code decoder::get_items_in_map_chunked(
+        QCBORDecodeContext* ctx,
+        const std::vector<item_spec>& specs,
+        std::vector<decoded_item>& out) {
+    // QCBOR v1.2 tracks matched requests in one uint64_t bitmap
+    // (MapSearch's uFoundItemBitMap). More than 64 specs in one call shifts
+    // past bit 63: the wrapped bit aliases an earlier request, which either
+    // reports a false duplicate label (62) or leaves missing items marked as
+    // found. Query in chunks of at most 64 specs; MapSearch rewinds to the
+    // map start on each call, so later chunks re-scan the same entered map.
+    constexpr size_t kMaxSpecsPerCall = 64;
+
+    out.clear();
+    if (specs.empty()) return {};
+    out.reserve(specs.size());
+
+    std::vector<QCBORItem> items;
+    for (size_t first = 0; first < specs.size(); first += kMaxSpecsPerCall) {
+        const size_t count = (specs.size() - first < kMaxSpecsPerCall)
+                                 ? (specs.size() - first)
+                                 : kMaxSpecsPerCall;
+        // Zero-initialize: the trailing entry is the QCBOR_TYPE_NONE sentinel.
+        items.assign(count + 1, QCBORItem{});
+        for (size_t i = 0; i < count; ++i) {
+            const item_spec& spec = specs[first + i];
+            QCBORItem& qi = items[i];
+            if (spec.is_int_label) {
+                qi.uLabelType = QCBOR_TYPE_INT64;
+                qi.label.int64 = spec.label_int;
+            } else if (spec.label_str) {
+                qi.uLabelType = QCBOR_TYPE_TEXT_STRING;
+                qi.label.string.ptr  = spec.label_str;
+                qi.label.string.len  = strlen(spec.label_str);
+            }
+            qi.uDataType = static_cast<uint8_t>(spec.type);
+        }
+
+        QCBORDecode_GetItemsInMap(ctx, items.data());
+        const QCBORError err = QCBORDecode_GetError(ctx);
+        if (err != QCBOR_SUCCESS) {
+            out.clear();   // never expose a partial batch on error
+            return make_error_code(static_cast<errc>(err));
+        }
+
+        for (size_t i = 0; i < count; ++i)
+            out.push_back(convert_item(items[i]));
+    }
+    return {};
+}
+
 inline std::error_code decoder::impl_get_items_in_map(
         const std::vector<item_spec>& specs,
         std::vector<decoded_item>& out) {
 
-    if (specs.empty()) {
-        out.clear();
-        return {};
-    }
-
     out.clear();
-    out.reserve(specs.size());
+    if (specs.empty())
+        return {};
 
     // Enter the map first (GetItemsInMap requires the context positioned at a map)
     QCBORDecode_EnterMap(&ctx_, nullptr);
@@ -2937,34 +2964,14 @@ inline std::error_code decoder::impl_get_items_in_map(
     if (enterErr != QCBOR_SUCCESS)
         return make_error_code(static_cast<errc>(enterErr));
 
-    // Build QCBORItem list
-    std::vector<QCBORItem> items(specs.size() + 1); // +1 for sentinel
-    for (size_t i = 0; i < specs.size(); ++i) {
-        QCBORItem& qi = items[i];
-        memset(&qi, 0, sizeof(qi));
-        if (specs[i].is_int_label) {
-            qi.uLabelType = QCBOR_TYPE_INT64;
-            qi.label.int64 = specs[i].label_int;
-        } else if (specs[i].label_str) {
-            qi.uLabelType = QCBOR_TYPE_TEXT_STRING;
-            qi.label.string.ptr  = specs[i].label_str;
-            qi.label.string.len  = strlen(specs[i].label_str);
-        }
-        qi.uDataType = static_cast<uint8_t>(specs[i].type);
-    }
-
-    QCBORDecode_GetItemsInMap(&ctx_, items.data());
-    QCBORError err = QCBORDecode_GetError(&ctx_);
-    if (err != QCBOR_SUCCESS)
-        return make_error_code(static_cast<errc>(err));
-
-    for (size_t i = 0; i < specs.size(); ++i)
-        out.push_back(convert_item(items[i]));
+    const std::error_code ec = get_items_in_map_chunked(&ctx_, specs, out);
+    if (ec)
+        return ec;
 
     // ExitMap after GetItemsInMap (it consumes map items but doesn't exit)
     ctx_.uLastError = QCBOR_SUCCESS;
     QCBORDecode_ExitMap(&ctx_);
-    err = QCBORDecode_GetError(&ctx_);
+    QCBORError err = QCBORDecode_GetError(&ctx_);
     return err == QCBOR_SUCCESS ? std::error_code{}
                                  : make_error_code(static_cast<errc>(err));
 }
