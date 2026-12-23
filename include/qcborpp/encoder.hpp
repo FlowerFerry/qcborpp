@@ -438,7 +438,11 @@ public:
     /** @brief  Merge a single key-value pair. Sugar: m.merge("key", 42). */
     basic_map_builder& merge(std::string_view key, int v) { return merge(key, static_cast<int64_t>(v)); }
     basic_map_builder& merge(std::string_view key, int64_t v);
+    /** @brief  Merge a single key-value pair with an unsigned 32-bit integer value. */
+    basic_map_builder& merge(std::string_view key, unsigned int v);
     basic_map_builder& merge(std::string_view key, std::string_view v);
+    /** @brief  Merge a single key-value pair with a null-terminated C string value. */
+    basic_map_builder& merge(std::string_view key, const char* v);
     basic_map_builder& merge(std::string_view key, double v);
     basic_map_builder& merge(std::string_view key, bool v);
     basic_map_builder& merge(std::string_view key, std::nullptr_t);
@@ -1169,7 +1173,15 @@ inline basic_map_builder<Enc>& basic_map_builder<Enc>::merge(std::string_view ke
     (*this)[key] = v; return *this;
 }
 template<typename Enc>
+inline basic_map_builder<Enc>& basic_map_builder<Enc>::merge(std::string_view key, unsigned int v) {
+    (*this)[key] = v; return *this;
+}
+template<typename Enc>
 inline basic_map_builder<Enc>& basic_map_builder<Enc>::merge(std::string_view key, std::string_view v) {
+    (*this)[key] = v; return *this;
+}
+template<typename Enc>
+inline basic_map_builder<Enc>& basic_map_builder<Enc>::merge(std::string_view key, const char* v) {
     (*this)[key] = v; return *this;
 }
 template<typename Enc>

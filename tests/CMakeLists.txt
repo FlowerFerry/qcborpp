@@ -74,6 +74,7 @@ add_executable(qcborpp_tests
     test_encoder_dtor_noexcept.cpp
     test_forced_map_validation.cpp
     test_merge_validation.cpp
+    test_merge_literal_overload.cpp
     test_chained_lookup_scope.cpp
     test_proxy_scope_identity.cpp
     test_chained_builder_scope.cpp
