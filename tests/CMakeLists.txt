@@ -160,6 +160,7 @@ target_compile_features(qcborpp_tests PRIVATE cxx_std_17)
 # ── 4. Benchmark executable (separate target, not run by default) ──
 add_executable(qcborpp_bench
     test_bench.cpp
+    bench_int_keys.cpp
     test_main.cpp
 )
 

@@ -700,6 +700,11 @@ and type-mismatch cases. Hard decode errors still throw.
 > accessing a duplicate key throws `duplicate_label` (62), while other keys remain usable.
 > `contains(duplicate_key)`, `size()`, and `for_each()` also throw 62, and `finish()` reports
 > the duplicate. INT64 and UINT64 labels are kept distinct.
+>
+> **Integer-key cache:** integer labels are indexed by a type-preserving hash of
+> `(label type, bits)`, so prefetch construction and duplicate detection are O(n) overall,
+> lookups are O(1), and `for_each_int()` / `for_each_integer()` still visit entries in
+> encoded order. INT64 and UINT64 labels with the same bits never alias.
 
 **get_or — safe access with default fallback:**
 
@@ -1086,7 +1091,7 @@ decoder dec(const_byte_span data);
 |--------|-------------|
 | `prefetch()` | **One-pass cache**: decode all items into internal hash map. Subsequent `operator[]` calls are O(1) cache hits. Called automatically when `force_prefetch` is true. |
 | `operator[](std::string_view)` | Look up by string label. If prefetched, O(1); otherwise uses QCBOR Spiffy single-key scan. |
-| `operator[](int64_t)` | Look up by integer label |
+| `operator[](int64_t)` | Look up by integer label. If prefetched, O(1) via the type-preserving hash index. |
 | `operator[](const char*)` | Look up by C-string label |
 | `get_items(specs, out)` | Batch-decode using QCBOR native `GetItemsInMap`. Single traversal for all keys. |
 | `contains(std::string_view)` | Auto-prefetches; check if a string-key exists |
