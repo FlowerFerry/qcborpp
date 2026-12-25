@@ -145,6 +145,14 @@ container.as_map();            // throws: array_scope is gone
   The pool must outlive the decoder and all proxies/`decoded_item` values that
   use those allocations. `data_allocated` / `label_allocated` only indicate
   allocator ownership; they do not extend any lifetime.
+- Pool sizing with arrays: `array_scope::done()`/`next()` reuse the QCBOR
+  nesting state so each element is decoded at most once while reading.
+  Exiting an array scope still makes QCBOR re-scan its elements to locate the
+  array end (it has no cached end offset for an entered array), so every
+  indefinite-length or `all_strings=true` string in an array is parsed a
+  second time on scope exit. Size the pool to hold the decoded strings plus
+  room for that exit re-scan (roughly twice the string payload); a pool that
+  only fits one pass fails with `errc::string_allocate` (46) at exit.
 
 ### Summary
 

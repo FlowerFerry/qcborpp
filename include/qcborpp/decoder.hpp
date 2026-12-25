@@ -133,6 +133,7 @@ class decoder {
         size_t   declared   = 0;      ///< Definite-length header count.
         size_t   count      = 0;      ///< Value exposed by array_scope::size().
         size_t   consumed   = 0;      ///< Items handed out by next().
+        size_t   nesting_index = 0;   ///< QCBOR nesting level of this array.
         std::shared_ptr<container_proxy_state> pending;  ///< Last container proxy.
     };
 
@@ -148,6 +149,10 @@ class decoder {
         st->size_known = !array_indefinite_;
         st->declared   = array_indefinite_ ? 0 : static_cast<size_t>(array_count_);
         st->count      = st->declared;
+        const auto& nesting = ctx_.nesting;
+        if (nesting.pCurrent != nullptr)
+            st->nesting_index =
+                static_cast<size_t>(nesting.pCurrent - nesting.pLevels);
         array_states_.emplace(sid, st);
         return st;
     }
@@ -1997,29 +2002,41 @@ inline array_scope& array_scope::operator=(array_scope&& o) noexcept {
 }
 
 inline bool array_scope::done() const {
-    QCBORItem item;
-    QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &item);
-    if (e == QCBOR_ERR_NO_MORE_ITEMS) {
-        if (state_->indefinite) {
-            // QCBOR returns NO_MORE_ITEMS both for a real break and for a
-            // truncated input.  At a real break the nesting count cursor is
-            // zero; with no break it remains UINT16_MAX.
-            const QCBORDecodeNesting& nesting = dec_->ctx_.nesting;
-            const uint16_t remaining = nesting.pCurrent
-                ? nesting.pCurrent->u.ma.uCountCursor : UINT16_MAX;
-            if (remaining == UINT16_MAX)
-                throw error(errc::hit_end);
-            state_->count = state_->consumed;
-            state_->size_known = true;
-        } else if (state_->consumed < state_->count) {
+    // Do not decode the next element to answer done(): QCBOR's PeekNext
+    // decodes the item for real and restores the cursor/nesting, but memory
+    // pool allocations made while decoding an indefinite string are not
+    // rolled back. Use this array's QCBOR nesting level instead:
+    // uCountCursor is 0 when a definite array is fully consumed and 0 (or
+    // ZERO_LENGTH for an empty bounded indefinite array) once the break of an
+    // indefinite array has been consumed.
+    if (state_->pending && state_->pending->pending)
+        return false;   // a container header is still pending in the stream
+
+    if (!state_->indefinite) {
+        // Definite array: the wrapper consumed count is authoritative. This
+        // also answers correctly while an inner scope is still alive (the
+        // container element counts as consumed when next() returned it).
+        if (state_->consumed >= state_->count)
+            return true;
+        if (UsefulInputBuf_BytesUnconsumed(&dec_->ctx_.InBuf) == 0)
             throw error(errc::hit_end);
-        }
+        return false;
+    }
+
+    // Indefinite array: this scope's QCBOR nesting level has uCountCursor 0
+    // (or ZERO_LENGTH for an empty bounded array) once the break was consumed.
+    const QCBORDecodeNesting& nesting = dec_->ctx_.nesting;
+    const auto& lvl = nesting.pLevels[state_->nesting_index];
+    const uint16_t cursor = lvl.u.ma.uCountCursor;
+    if (cursor == 0 || cursor == QCBOR_COUNT_INDICATES_ZERO_LENGTH) {
+        state_->count = state_->consumed;
+        state_->size_known = true;
         return true;
     }
-    if (e == QCBOR_ERR_HIT_END)
+    // Not at the break. With no input left the elements or the missing break
+    // are truncated; otherwise more remain.
+    if (UsefulInputBuf_BytesUnconsumed(&dec_->ctx_.InBuf) == 0)
         throw error(errc::hit_end);
-    if (e != QCBOR_SUCCESS)
-        throw error(static_cast<errc>(e));
     return false;
 }
 
@@ -2036,26 +2053,43 @@ inline item_proxy array_scope::next() {
     if (state_->pending && state_->pending->pending)
         throw error(errc::unexpected_type,
                     "previous container element has not been entered");
-    QCBORItem peek;
-    QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &peek);
-    if (e != QCBOR_SUCCESS) {
-        // Force error through VGetNext + check_err to get exception
-        QCBORItem dummy;
-        QCBORDecode_VGetNext(dec_->raw_ctx(), &dummy);
-        dec_->check_err();
+
+    // Fast scalar path: a plain scalar (major type 0-3 or 7) can be decoded
+    // once with VGetNext. A separate PeekNext would decode the element a
+    // second time and, for indefinite strings, allocate from the memory pool
+    // again without rolling the allocation back. Items starting with a tag
+    // (major 6) or a container (major 4/5) use the peek path below; a
+    // container header itself does not allocate from the string pool.
+    const UsefulInputBuf& uib = dec_->ctx_.InBuf;
+    const uint8_t* input = static_cast<const uint8_t*>(uib.UB.ptr);
+    const bool have_byte = input != nullptr && uib.cursor < uib.UB.len;
+    const uint8_t major = have_byte
+        ? static_cast<uint8_t>(input[uib.cursor] >> 5) : 0;
+    const bool plain_scalar =
+        have_byte && major != 4 && major != 5 && major != 6;
+
+    if (!plain_scalar) {
+        QCBORItem peek;
+        QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &peek);
+        if (e != QCBOR_SUCCESS) {
+            // Force error through VGetNext + check_err to get exception
+            QCBORItem dummy;
+            QCBORDecode_VGetNext(dec_->raw_ctx(), &dummy);
+            dec_->check_err();
+        }
+        if (peek.uDataType == QCBOR_TYPE_MAP || peek.uDataType == QCBOR_TYPE_ARRAY) {
+            // Container: bare proxy. as_map()/as_array() call Enter* to consume
+            // the header. Record kind and cursor offset so the proxy can be
+            // entered exactly once and wrong-kind attempts stay unconsumed.
+            auto st = std::make_shared<decoder::container_proxy_state>();
+            st->type = static_cast<cbor_type>(peek.uDataType);
+            st->offset = UsefulInputBuf_Tell(&dec_->raw_ctx()->InBuf);
+            state_->pending = st;
+            ++state_->consumed;
+            return item_proxy{*dec_, scope_id_, std::move(st)};
+        }
     }
-    if (peek.uDataType == QCBOR_TYPE_MAP || peek.uDataType == QCBOR_TYPE_ARRAY) {
-        // Container: bare proxy. as_map()/as_array() call Enter* to consume
-        // the header. Record kind and cursor offset so the proxy can be
-        // entered exactly once and wrong-kind attempts stay unconsumed.
-        auto st = std::make_shared<decoder::container_proxy_state>();
-        st->type = static_cast<cbor_type>(peek.uDataType);
-        st->offset = UsefulInputBuf_Tell(&dec_->raw_ctx()->InBuf);
-        state_->pending = st;
-        ++state_->consumed;
-        return item_proxy{*dec_, scope_id_, std::move(st)};
-    }
-    // Scalar: VGetNext consumes + cache for getters.
+    // Scalar: VGetNext consumes + cache for getters (one decode).
     decoded_item di = dec_->v_get_next();
     ++state_->consumed;
     return item_proxy{*dec_, di, scope_id_};

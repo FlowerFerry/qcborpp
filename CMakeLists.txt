@@ -24,7 +24,7 @@ target_compile_features(qcborpp INTERFACE cxx_std_17)
 #
 # We try find_package first; if not found, look for a qcbor target.
 find_package(QCBOR QUIET)
-if(QCBOR_FOUND)
+if(TARGET QCBOR::qcbor)
     target_link_libraries(qcborpp INTERFACE QCBOR::qcbor)
 elseif(TARGET qcbor)
     target_link_libraries(qcborpp INTERFACE qcbor)

@@ -20,31 +20,81 @@ if(NOT Catch2_POPULATED)
 endif()
 list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
 
-# ── 2. Fetch and build QCBOR ──
+# ── 2. QCBOR: reuse a parent-provided target, otherwise fetch and build ──
 # QCBOR is a C library. CMake languages are global, so enable C immediately
-# before fetching QCBOR; this keeps earlier Catch2 configuration C++-only and
+# before setting up QCBOR; this keeps earlier Catch2 configuration C++-only and
 # only requires a C compiler on the QCBOR/test path.
 enable_language(C)
 
-FetchContent_Declare(
-    qcbor_dep
-    GIT_REPOSITORY https://github.com/laurencelundblade/QCBOR.git
-    GIT_TAG        v1.2
-)
-# Keep QCBOR's own test target off by default, but do not overwrite a parent
-# project's choice. QCBOR_OPT_DISABLE_FLOAT_HW_USE is intentionally left alone:
-# the tests must run with the same QCBOR configuration as the consumer.
+# QCBOR_OPT_DISABLE_FLOAT_HW_USE is intentionally left alone: the tests must
+# run with the same QCBOR configuration as the consumer.
 if(QCBOR_OPT_DISABLE_FLOAT_HW_USE)
     message(FATAL_ERROR
         "qcborpp tests require QCBOR hardware floating point. "
         "Set QCBOR_OPT_DISABLE_FLOAT_HW_USE=OFF or QCBORPP_BUILD_TESTS=OFF.")
 endif()
-if(NOT DEFINED BUILD_QCBOR_TEST)
-    set(BUILD_QCBOR_TEST OFF CACHE STRING "Build QCBOR test suite")
+
+# Prefer an existing QCBOR target (parent add_subdirectory or find_package).
+set(_qcborpp_qcbor_target "")
+if(TARGET QCBOR::qcbor)
+    set(_qcborpp_qcbor_target QCBOR::qcbor)
+elseif(TARGET qcbor)
+    set(_qcborpp_qcbor_target qcbor)
 endif()
-FetchContent_GetProperties(qcbor_dep)
-if(NOT qcbor_dep_POPULATED)
+
+set(_qcborpp_qcbor_src "")
+if(_qcborpp_qcbor_target)
+    # Reuse the parent target. The tag-disabled smoke test compiles QCBOR C
+    # sources directly, so locate or fetch the source tree without creating
+    # another QCBOR library target.
+    if(TARGET qcbor)
+        get_target_property(_qcborpp_qcbor_hint qcbor SOURCE_DIR)
+        if(_qcborpp_qcbor_hint
+           AND EXISTS "${_qcborpp_qcbor_hint}/src/qcbor_decode.c")
+            set(_qcborpp_qcbor_src "${_qcborpp_qcbor_hint}")
+        endif()
+    endif()
+
+    if(NOT _qcborpp_qcbor_src)
+        if(CMAKE_VERSION VERSION_LESS 3.18)
+            # SOURCE_SUBDIR is unavailable; populate without add_subdirectory.
+            FetchContent_Declare(
+                qcbor_dep
+                GIT_REPOSITORY https://github.com/laurencelundblade/QCBOR.git
+                GIT_TAG        v1.2
+            )
+            FetchContent_GetProperties(qcbor_dep)
+            if(NOT qcbor_dep_POPULATED)
+                FetchContent_Populate(qcbor_dep)
+            endif()
+        else()
+            # A nonexistent SOURCE_SUBDIR populates the source tree without
+            # running QCBOR's CMakeLists.txt (which would create target qcbor).
+            FetchContent_Declare(
+                qcbor_dep
+                GIT_REPOSITORY https://github.com/laurencelundblade/QCBOR.git
+                GIT_TAG        v1.2
+                SOURCE_SUBDIR  __qcborpp_source_only__
+            )
+            FetchContent_MakeAvailable(qcbor_dep)
+        endif()
+        set(_qcborpp_qcbor_src "${qcbor_dep_SOURCE_DIR}")
+    endif()
+else()
+    # No QCBOR target yet: fetch and build QCBOR, then test against it.
+    FetchContent_Declare(
+        qcbor_dep
+        GIT_REPOSITORY https://github.com/laurencelundblade/QCBOR.git
+        GIT_TAG        v1.2
+    )
+    # Keep QCBOR's own test target off by default, but do not overwrite a
+    # parent project's choice.
+    if(NOT DEFINED BUILD_QCBOR_TEST)
+        set(BUILD_QCBOR_TEST OFF CACHE STRING "Build QCBOR test suite")
+    endif()
     FetchContent_MakeAvailable(qcbor_dep)
+    set(_qcborpp_qcbor_target qcbor)
+    set(_qcborpp_qcbor_src "${qcbor_dep_SOURCE_DIR}")
 endif()
 
 # ── 3. Test executable (unit tests only, no benchmark) ──
@@ -88,6 +138,7 @@ add_executable(qcborpp_tests
     test_chained_builder_scope.cpp
     test_text_key_length.cpp
     test_array_scope_status.cpp
+    test_array_readahead_pool.cpp
     test_decoded_item_contract.cpp
     test_coverage_gap4.cpp
     test_wire_format.cpp
@@ -101,11 +152,7 @@ add_executable(qcborpp_tests
 target_link_libraries(qcborpp_tests PRIVATE
     qcborpp
     Catch2::Catch2
-    qcbor
-)
-
-target_include_directories(qcborpp_tests PRIVATE
-    "${qcbor_dep_SOURCE_DIR}/inc"
+    ${_qcborpp_qcbor_target}
 )
 
 target_compile_features(qcborpp_tests PRIVATE cxx_std_17)
@@ -119,11 +166,7 @@ add_executable(qcborpp_bench
 target_link_libraries(qcborpp_bench PRIVATE
     qcborpp
     Catch2::Catch2
-    qcbor
-)
-
-target_include_directories(qcborpp_bench PRIVATE
-    "${qcbor_dep_SOURCE_DIR}/inc"
+    ${_qcborpp_qcbor_target}
 )
 
 target_compile_features(qcborpp_bench PRIVATE cxx_std_17)
@@ -131,16 +174,16 @@ target_compile_features(qcborpp_bench PRIVATE cxx_std_17)
 # ── 4b. QCBOR_DISABLE_TAGS smoke test ──
 add_executable(qcborpp_no_tags_smoke
     test_no_tags_smoke.cpp
-    "${qcbor_dep_SOURCE_DIR}/src/qcbor_decode.c"
-    "${qcbor_dep_SOURCE_DIR}/src/qcbor_encode.c"
-    "${qcbor_dep_SOURCE_DIR}/src/qcbor_err_to_str.c"
-    "${qcbor_dep_SOURCE_DIR}/src/UsefulBuf.c"
-    "${qcbor_dep_SOURCE_DIR}/src/ieee754.c"
+    "${_qcborpp_qcbor_src}/src/qcbor_decode.c"
+    "${_qcborpp_qcbor_src}/src/qcbor_encode.c"
+    "${_qcborpp_qcbor_src}/src/qcbor_err_to_str.c"
+    "${_qcborpp_qcbor_src}/src/UsefulBuf.c"
+    "${_qcborpp_qcbor_src}/src/ieee754.c"
 )
 
 target_include_directories(qcborpp_no_tags_smoke PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../include"
-    "${qcbor_dep_SOURCE_DIR}/inc"
+    "${_qcborpp_qcbor_src}/inc"
 )
 
 target_compile_features(qcborpp_no_tags_smoke PRIVATE cxx_std_17)
@@ -157,3 +200,33 @@ add_test(NAME qcborpp_no_tags_smoke
 include(Catch)
 catch_discover_tests(qcborpp_tests)
 # Benchmarks are opt-in: cmake --build . --target qcborpp_bench && ctest -C bench
+
+# ── 6. CMake configuration matrix (R15) ──
+# Configures minimal consumer projects around qcborpp (standalone, parent
+# `qcbor` target, parent `QCBOR::qcbor` target, manual include/library
+# variables) with QCBORPP_BUILD_TESTS on and off.  Every tests=ON configure
+# also configures Catch2, so the matrix is skipped for cross builds where the
+# nested compiler is not runnable.
+if(NOT CMAKE_CROSSCOMPILING
+   AND DEFINED catch2_SOURCE_DIR AND EXISTS "${catch2_SOURCE_DIR}/CMakeLists.txt"
+   AND DEFINED qcbor_dep_SOURCE_DIR AND EXISTS "${qcbor_dep_SOURCE_DIR}/CMakeLists.txt")
+    if(TARGET qcbor)
+        set(_qcborpp_cmake_config_qcbor_lib "$<TARGET_FILE:qcbor>")
+    else()
+        set(_qcborpp_cmake_config_qcbor_lib "")
+    endif()
+    add_test(NAME qcborpp_cmake_config
+        COMMAND ${CMAKE_COMMAND}
+            "-DQC_QCBORPP_SRC=${CMAKE_CURRENT_LIST_DIR}/.."
+            "-DQC_QCBOR_SRC=${qcbor_dep_SOURCE_DIR}"
+            "-DQC_CATCH2_SRC=${catch2_SOURCE_DIR}"
+            "-DQC_QCBOR_LIB=${_qcborpp_cmake_config_qcbor_lib}"
+            "-DQC_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/cmake_config_test"
+            "-DQC_GENERATOR=${CMAKE_GENERATOR}"
+            "-DQC_GENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+            "-DQC_GENERATOR_TOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+            "-DQC_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+            "-DQC_C_COMPILER=${CMAKE_C_COMPILER}"
+            "-DQC_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+            -P "${CMAKE_CURRENT_LIST_DIR}/cmake/run_cmake_config_tests.cmake")
+endif()
