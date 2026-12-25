@@ -10,6 +10,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <qcborpp/qcborpp.hpp>
 #include <cstdint>
+#include <string_view>
+#include <vector>
 
 using namespace qcborpp;
 
@@ -359,4 +361,200 @@ TEST_CASE("R03: hard error stays visible after a handled get_or throw",
     }
     CHECK(dec.error_state().value() == static_cast<int>(errc::hit_end));
     CHECK(dec.finish().value() == static_cast<int>(errc::hit_end));
+}
+
+// ============================================================================
+// R09: container entry, chained lookup, special text keys and batch access
+// must classify recoverable errors like scalar lookups: missing key and type
+// mismatch are rewound/cleared when auto-rewind is enabled, hard errors stay
+// sticky, and an explicit map_auto_rewind(false) is respected.
+// Tag: [recoverable_errors][R09]
+// ============================================================================
+
+namespace {
+
+const_byte_span make_r09_xy_map(dynamic_encoder& enc) {
+    enc.open_map();
+    enc.add_text("x"); enc.add_int64(1);
+    enc.add_text("y"); enc.add_int64(2);
+    enc.close_map();
+    return enc.finish();
+}
+
+template <class F>
+void expect_r09_code(errc code, F&& f, const char* what) {
+    INFO(what);
+    bool threw = false;
+    try { f(); }
+    catch (const error& e) {
+        threw = true;
+        CHECK(e.code() == code);
+    }
+    CHECK(threw);
+}
+
+bool try_read_y(item_proxy p, int64_t expected) {
+    try {
+        return p.as_int64() == expected;
+    } catch (const error&) {
+        return false;
+    }
+}
+
+} // namespace
+
+TEST_CASE("R09: recoverable failures in entry and chaining leave decoder clean",
+          "[recoverable_errors][R09]") {
+    dynamic_encoder enc;
+    const auto data = make_r09_xy_map(enc);
+
+    for (bool prefetch : {true, false}) {
+        INFO("force_prefetch=" << prefetch);
+
+        auto run = [&](errc expected, const char* what, auto&& op) {
+            decoder dec(data);
+            dec.set_force_prefetch(prefetch);
+            {
+                auto m = dec.map();
+                expect_r09_code(expected, [&] { op(m); }, what);
+                CHECK_FALSE(dec.error_state());
+                // A normal sibling key must stay readable in the same scope.
+                CHECK(try_read_y(m["y"], 2));
+                CHECK_FALSE(dec.error_state());
+            }
+            CHECK_FALSE(dec.finish());
+        };
+
+        run(errc::unexpected_type, "x as_map",
+            [](auto& m) { (void)m["x"].as_map(); });
+        run(errc::unexpected_type, "x as_array",
+            [](auto& m) { (void)m["x"].as_array(); });
+        run(errc::unexpected_type, "x chain",
+            [](auto& m) { (void)m["x"]["z"]; });
+        run(errc::label_not_found, "absent as_map",
+            [](auto& m) { (void)m["absent"].as_map(); });
+        run(errc::label_not_found, "absent as_array",
+            [](auto& m) { (void)m["absent"].as_array(); });
+        run(errc::label_not_found, "absent chain",
+            [](auto& m) { (void)m["absent"]["z"]; });
+        run(errc::label_not_found, "empty text key",
+            [](auto& m) { (void)m[""].as_int64(); });
+        run(errc::label_not_found, "NUL text key",
+            [](auto& m) {
+                (void)m[std::string_view{"a\0b", 3}].as_int64();
+            });
+    }
+}
+
+TEST_CASE("R09: batch lookups classify recoverable errors like scalar lookups",
+          "[recoverable_errors][R09]") {
+    dynamic_encoder enc;
+    const auto data = make_r09_xy_map(enc);
+
+    for (bool prefetch : {true, false}) {
+        INFO("force_prefetch=" << prefetch);
+
+        // map_scope::get_items with a wrong expected type: recoverable 61.
+        {
+            decoder dec(data);
+            dec.set_force_prefetch(prefetch);
+            {
+                auto m = dec.map();
+                std::vector<decoder::item_spec> specs{
+                    decoder::item_spec{0, "x", cbor_type::text_string, false}};
+                std::vector<decoded_item> out;
+                const auto ec = m.get_items(specs, out);
+                CHECK(ec == errc::unexpected_type);
+                CHECK(out.empty());
+                CHECK_FALSE(dec.error_state());
+                CHECK(try_read_y(m["y"], 2));
+                CHECK_FALSE(dec.error_state());
+            }
+            CHECK_FALSE(dec.finish());
+        }
+
+        // A missing key is not an error: type none, rest of the batch fine.
+        {
+            decoder dec(data);
+            dec.set_force_prefetch(prefetch);
+            {
+                auto m = dec.map();
+                std::vector<decoder::item_spec> specs{
+                    decoder::item_spec{0, "absent", cbor_type::any, false},
+                    decoder::item_spec{0, "y", cbor_type::any, false}};
+                std::vector<decoded_item> out;
+                const auto ec = m.get_items(specs, out);
+                CHECK_FALSE(ec);
+                REQUIRE(out.size() == 2);
+                CHECK(out[0].type == cbor_type::none);
+                CHECK(out[1].type == cbor_type::int64);
+                CHECK(out[1].value.int64_val == 2);
+                CHECK_FALSE(dec.error_state());
+                CHECK(try_read_y(m["y"], 2));
+            }
+            CHECK_FALSE(dec.finish());
+        }
+    }
+
+    // decoder::get_items_in_map: the returned error_code is recoverable and
+    // the decoder is left usable (map fully exited, no sticky state).
+    {
+        decoder dec(data);
+        std::vector<decoder::item_spec> specs{
+            decoder::item_spec{0, "x", cbor_type::text_string, false}};
+        std::vector<decoded_item> out;
+        const auto ec = dec.get_items_in_map(specs, out);
+        CHECK(ec == errc::unexpected_type);
+        CHECK(out.empty());
+        CHECK_FALSE(dec.error_state());
+        bool y_ok = false;
+        try {
+            auto m = dec.map();
+            y_ok = (m["y"].as_int64() == 2);
+        } catch (const error&) {
+            y_ok = false;
+        }
+        CHECK(y_ok);
+        CHECK_FALSE(dec.error_state());
+        CHECK_FALSE(dec.finish());
+    }
+}
+
+TEST_CASE("R09: hard errors stay sticky and auto_rewind=false is respected",
+          "[recoverable_errors][R09]") {
+    // Hard error through the chained-lookup path: truncated input.
+    {
+        const uint8_t data[] = {0xA1, 0x61, 'x', 0xA1, 0x61, 'k'};
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        dec.set_force_prefetch(false);
+        {
+            auto m = dec.map();
+            expect_r09_code(errc::hit_end,
+                            [&] { (void)m["x"]["z"]; },
+                            "truncated chain");
+            CHECK(dec.error_state().value() == static_cast<int>(errc::hit_end));
+        }
+        CHECK(dec.finish().value() == static_cast<int>(errc::hit_end));
+    }
+
+    // map_auto_rewind(false): a recoverable chain failure is left in the
+    // decoder state instead of being rewound and cleared.
+    {
+        dynamic_encoder enc;
+        const auto data = make_r09_xy_map(enc);
+        decoder dec(data);
+        dec.set_force_prefetch(false);
+        dec.set_map_auto_rewind(false);
+        {
+            auto m = dec.map();
+            expect_r09_code(errc::unexpected_type,
+                            [&] { (void)m["x"]["z"]; },
+                            "chain with auto_rewind off");
+            CHECK(dec.error_state().value() ==
+                  static_cast<int>(errc::unexpected_type));
+            CHECK_FALSE(try_read_y(m["y"], 2)); // not auto-cleared
+        }
+        CHECK(dec.finish().value() ==
+              static_cast<int>(errc::unexpected_type));
+    }
 }

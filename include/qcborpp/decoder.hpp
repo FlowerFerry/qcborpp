@@ -190,26 +190,40 @@ class decoder {
     // Recoverable lookup errors (missing key / type mismatch) are rewound so
     // the next lookup works; hard decode errors are left in uLastError so
     // finish() and error_state() still report them.
-    void auto_rewind_check() {
+    //
+    // Shared classification for every lookup/entry/batch path. Applies the
+    // recovery policy to the current QCBOR error state and returns the code
+    // (QCBOR_SUCCESS when the state is clean):
+    //  - SUCCESS: rewind the bounded map (when auto-rewind is enabled).
+    //  - LABEL_NOT_FOUND / UNEXPECTED_TYPE: recoverable; rewind when enabled,
+    //    which also clears uLastError.
+    //  - DUPLICATE_LABEL: record duplicate_keys_seen_ so error_state()/finish()
+    //    keep reporting it, then recover like the other lookup errors.
+    //  - anything else: hard error, left in uLastError (sticky).
+    uint8_t classify_lookup_error() {
         const uint8_t err = ctx_.uLastError;
         if (err == QCBOR_SUCCESS) {
             if (map_auto_rewind_ && map_depth_ > 0)
                 QCBORDecode_Rewind(&ctx_);
-            return;
+            return QCBOR_SUCCESS;
         }
-        if (err == QCBOR_ERR_LABEL_NOT_FOUND ||
-            err == QCBOR_ERR_UNEXPECTED_TYPE) {
-            if (map_auto_rewind_ && map_depth_ > 0)
-                QCBORDecode_Rewind(&ctx_);
-            throw error(static_cast<errc>(err));
-        }
-        if (err == QCBOR_ERR_DUPLICATE_LABEL) {
+        if (err == QCBOR_ERR_DUPLICATE_LABEL)
             duplicate_keys_seen_ = true;
-            if (map_auto_rewind_ && map_depth_ > 0)
-                QCBORDecode_Rewind(&ctx_);
+        const bool recoverable =
+            err == QCBOR_ERR_LABEL_NOT_FOUND ||
+            err == QCBOR_ERR_UNEXPECTED_TYPE ||
+            err == QCBOR_ERR_DUPLICATE_LABEL;
+        if (recoverable && map_auto_rewind_ && map_depth_ > 0)
+            QCBORDecode_Rewind(&ctx_);   // also clears uLastError
+        return err;
+    }
+
+    // Classify with classify_lookup_error() and throw the resulting code, or
+    // return normally after a successful rewind.
+    void auto_rewind_check() {
+        const uint8_t err = classify_lookup_error();
+        if (err != QCBOR_SUCCESS)
             throw error(static_cast<errc>(err));
-        }
-        throw error(static_cast<errc>(err));
     }
 
     scope_id enter_map() {
@@ -542,9 +556,9 @@ private:
 
     /** Batch-decode labeled items from an already-entered map, querying in
      *  chunks of at most 64 specs so QCBOR v1.2's 64-bit found-item bitmap
-     *  never sees an out-of-range shift. */
-    static std::error_code get_items_in_map_chunked(
-            QCBORDecodeContext* ctx,
+     *  never sees an out-of-range shift. Errors are classified with
+     *  classify_lookup_error() before returning. */
+    std::error_code get_items_in_map_chunked(
             const std::vector<item_spec>& specs,
             std::vector<decoded_item>& out);
 
@@ -1865,7 +1879,7 @@ inline std::error_code map_scope::get_items(
     out.clear();
     if (specs.empty()) return {};
     dec_->require_current_scope(scope_id_);
-    return decoder::get_items_in_map_chunked(dec_->raw_ctx(), specs, out);
+    return dec_->get_items_in_map_chunked(specs, out);
 }
 
 // ── array_scope ──
@@ -2840,15 +2854,16 @@ inline item_proxy item_proxy::enter_child(bool int_subkey, int64_t ikey,
     } else {
         QCBORDecode_EnterMap(dec_->raw_ctx(), nullptr);
     }
-    QCBORError e = QCBORDecode_GetError(dec_->raw_ctx());
-    if (e != QCBOR_SUCCESS)
-        throw error(static_cast<errc>(e));
+    // EnterMap leaves QCBOR's error state set when the value is missing or
+    // not a map. Classify it with the shared recovery rules before touching
+    // wrapper depth/scope bookkeeping: recoverable errors are rewound when
+    // enabled and thrown; hard errors stay sticky. On success this also
+    // rewinds the newly entered map so key lookups start at its beginning.
+    dec_->auto_rewind_check();
 
     dec_->map_depth_++;
     const decoder::scope_id child_id = dec_->push_scope();
     auto seg = std::make_shared<decoder::chain_segment>(chain_, *dec_, child_id);
-    // If the rewind check throws, seg unwinds the just-entered level.
-    dec_->auto_rewind_check();
 
     item_proxy p = int_subkey
         ? item_proxy{*dec_, {}, true, ikey, child_id}
@@ -2912,9 +2927,11 @@ inline decoded_item decoder::lookup_text_item(std::string_view key) {
     search[1].uLabelType = QCBOR_TYPE_NONE;
 
     QCBORDecode_GetItemsInMap(&ctx_, search);
-    const QCBORError e = QCBORDecode_GetError(&ctx_);
-    if (e != QCBOR_SUCCESS)
-        throw error(static_cast<errc>(e));
+    // Missing keys come back as QCBOR_TYPE_NONE without an error; duplicate
+    // labels set 62 and must go through the shared classification so the
+    // duplicate is recorded, the map is rewound when enabled, and the next
+    // lookup is not poisoned. Hard errors stay sticky.
+    auto_rewind_check();
     return convert_item(search[0]);
 }
 
@@ -3086,7 +3103,6 @@ inline void decoder::fill_spec_item(const item_spec& spec, QCBORItem& out) {
 }
 
 inline std::error_code decoder::get_items_in_map_chunked(
-        QCBORDecodeContext* ctx,
         const std::vector<item_spec>& specs,
         std::vector<decoded_item>& out) {
     // QCBOR v1.2 tracks matched requests in one uint64_t bitmap
@@ -3117,8 +3133,11 @@ inline std::error_code decoder::get_items_in_map_chunked(
         for (size_t i = 0; i < count; ++i)
             fill_spec_item(specs[first + i], items[i]);
 
-        QCBORDecode_GetItemsInMap(ctx, items.data());
-        const QCBORError err = QCBORDecode_GetError(ctx);
+        QCBORDecode_GetItemsInMap(&ctx_, items.data());
+        // Reuse the shared recovery classification: recoverable errors are
+        // rewound (clearing uLastError) when auto-rewind is enabled,
+        // duplicate labels stay recorded, hard errors stay sticky.
+        const uint8_t err = classify_lookup_error();
         if (err != QCBOR_SUCCESS) {
             out.clear();   // never expose a partial batch on error
             return make_error_code(static_cast<errc>(err));
@@ -3150,17 +3169,38 @@ inline std::error_code decoder::impl_get_items_in_map(
     // Enter the map first (GetItemsInMap requires the context positioned at a map)
     QCBORDecode_EnterMap(&ctx_, nullptr);
     QCBORError enterErr = QCBORDecode_GetError(&ctx_);
-    if (enterErr != QCBOR_SUCCESS)
+    if (enterErr != QCBOR_SUCCESS) {
+        classify_lookup_error();
         return make_error_code(static_cast<errc>(enterErr));
+    }
+    ++map_depth_;
+    const scope_id sid = push_scope();
 
-    const std::error_code ec = get_items_in_map_chunked(&ctx_, specs, out);
-    if (ec)
+    const std::error_code ec = get_items_in_map_chunked(specs, out);
+    if (ec) {
+        // Recoverable errors were already rewound/cleared by the chunked
+        // classification; exit the map so the decoder stays usable and the
+        // wrapper bookkeeping is balanced. With a sticky hard error (or
+        // auto-rewind off) QCBOR's ExitMap is a no-op and the error stays.
+        QCBORDecode_ExitMap(&ctx_);
+        --map_depth_;
+        pop_scope();
+        // If the state is clean, reset the cursor to the start of the
+        // enclosing container (or the input) so the map can be entered again.
+        // A duplicate-label failure keeps the cursor at the map end: the
+        // duplicate is recorded in duplicate_keys_seen_ (finish still reports
+        // 62) and a clean QCBOR finish must not turn into extra_bytes.
+        if (ctx_.uLastError == QCBOR_SUCCESS && ec != errc::duplicate_label)
+            QCBORDecode_Rewind(&ctx_);
         return ec;
+    }
 
     // ExitMap after GetItemsInMap (it consumes map items but doesn't exit)
     ctx_.uLastError = QCBOR_SUCCESS;
     QCBORDecode_ExitMap(&ctx_);
     QCBORError err = QCBORDecode_GetError(&ctx_);
+    --map_depth_;
+    pop_scope();
     return err == QCBOR_SUCCESS ? std::error_code{}
                                  : make_error_code(static_cast<errc>(err));
 }
