@@ -784,6 +784,24 @@ m.for_each_int([](int64_t key, decoded_item val) {
     // ...
 });
 // for_each_int auto-prefetches and returns *this for chaining
+// A UINT64 key above INT64_MAX throws errc::int_overflow instead of
+// fabricating a negative signed key; use for_each_integer() for those maps.
+```
+
+**for_each_integer — iterate integer-keyed entries with full key types:**
+
+```cpp
+auto m = dec.map();
+m.for_each_integer([](std::variant<int64_t, uint64_t> key, decoded_item val) {
+    if (std::holds_alternative<uint64_t>(key)) {
+        uint64_t ukey = std::get<uint64_t>(key);  // CBOR UINT64 label > INT64_MAX
+        // ...
+    } else {
+        int64_t skey = std::get<int64_t>(key);    // CBOR INT64 label
+        // ...
+    }
+});
+// for_each_integer auto-prefetches and returns *this for chaining
 ```
 
 **Combined pattern:**
@@ -1061,7 +1079,8 @@ decoder dec(const_byte_span data);
 | `size()` | Entry count (auto-prefetches) |
 | `empty()` | True if size == 0 (auto-prefetches) |
 | `for_each(f)` | Iterate (key, decoded_item) pairs — string keys only (auto-prefetches) |
-| `for_each_int(f)` | Iterate (int64_t key, decoded_item val) — int keys only (auto-prefetches) |
+| `for_each_int(f)` | Iterate (int64_t key, decoded_item val) — int keys only (auto-prefetches); throws `int_overflow` on a UINT64 key above INT64_MAX |
+| `for_each_integer(f)` | Iterate (std::variant<int64_t, uint64_t> key, decoded_item val) — int keys only, preserves INT64 vs UINT64 label type (auto-prefetches) |
 | `get_or(key, def)` | Lookup with fallback; returns decoded value |
 | `try_get<T>(key)` | Lookup returning `std::optional<T>` |
 

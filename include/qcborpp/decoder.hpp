@@ -20,6 +20,7 @@
 #include <unordered_set>
 #include <chrono>
 #include <optional>
+#include <variant>
 #include <cmath>
 #include <limits>
 #include <initializer_list>
@@ -803,13 +804,31 @@ public:
      *
      * Auto-prefetches if not already prefetched. The visitor receives
      * an int64_t key and a decoded_item value. String-keyed entries are
-     * skipped.
+     * skipped. A UINT64 key above INT64_MAX cannot be represented as
+     * int64_t and throws errc::int_overflow (use for_each_integer() to
+     * traverse the full CBOR integer-key space).
      *
      * @param visitor  Callable invoked for each (key, value) pair.
      * @return *this for chaining.
      */
     template<typename F>
     map_scope& for_each_int(F&& visitor);
+
+    /**
+     * @brief  Iterate all integer-keyed entries with type-preserving keys.
+     *
+     * Auto-prefetches if not already prefetched. The visitor receives a
+     * std::variant<int64_t, uint64_t> key that keeps the CBOR label type:
+     * signed labels (QCBOR_TYPE_INT64) use the int64_t alternative, unsigned
+     * labels above INT64_MAX (QCBOR_TYPE_UINT64) use uint64_t. String-keyed
+     * entries are skipped.
+     *
+     * @param visitor  Callable invoked as visitor(std::variant<int64_t, uint64_t>,
+     *                 decoded_item) for each integer-keyed pair.
+     * @return *this for chaining.
+     */
+    template<typename F>
+    map_scope& for_each_integer(F&& visitor);
 
     /**
      * @brief  Look up an item by null-terminated string label.
@@ -1868,8 +1887,40 @@ inline map_scope& map_scope::for_each_int(F&& visitor) {
     rethrow_prefetch_error();
     if (has_duplicate_keys())
         throw error(errc::duplicate_label);
-    for (auto& entry : int_cache_)
-        visitor(entry.first, entry.second);
+    for (size_t i = 0; i < int_cache_.size(); ++i) {
+        const int64_t bits = int_cache_[i].first;
+        if (int_label_types_[i] == QCBOR_TYPE_UINT64 &&
+            static_cast<uint64_t>(bits) >
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            // A UINT64 key above INT64_MAX has no int64_t representation;
+            // report it explicitly instead of fabricating a negative key.
+            throw error(errc::int_overflow);
+        }
+        visitor(bits, int_cache_[i].second);
+    }
+    return *this;
+}
+
+template<typename F>
+inline map_scope& map_scope::for_each_integer(F&& visitor) {
+    if (!prefetched_) prefetch();
+    rethrow_prefetch_error();
+    if (has_duplicate_keys())
+        throw error(errc::duplicate_label);
+    for (size_t i = 0; i < int_cache_.size(); ++i) {
+        if (int_label_types_[i] == QCBOR_TYPE_UINT64) {
+            // prefetch_cb stored the label bits via label.int64; reinterpret
+            // them back as the original unsigned key.
+            const uint64_t ukey = static_cast<uint64_t>(int_cache_[i].first);
+            visitor(std::variant<int64_t, uint64_t>(
+                        std::in_place_index<1>, ukey),
+                    int_cache_[i].second);
+        } else {
+            visitor(std::variant<int64_t, uint64_t>(
+                        std::in_place_index<0>, int_cache_[i].first),
+                    int_cache_[i].second);
+        }
+    }
     return *this;
 }
 
