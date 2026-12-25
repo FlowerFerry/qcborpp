@@ -200,7 +200,9 @@ add_test(NAME qcborpp_no_tags_smoke
 # ── 5. Register tests with CTest (bench excluded by default) ──
 include(Catch)
 catch_discover_tests(qcborpp_tests)
-# Benchmarks are opt-in: cmake --build . --target qcborpp_bench && ctest -C bench
+# Benchmarks are opt-in and are not registered with CTest. Build and run the
+# executable directly: cmake --build . --target qcborpp_bench &&
+# ./tests/qcborpp_bench "[bench]"
 
 # ── 6. CMake configuration matrix (R15) ──
 # Configures minimal consumer projects around qcborpp (standalone, parent

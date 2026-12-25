@@ -307,8 +307,8 @@ Decoding a map with many key lookups has three strategies:
 
 | Strategy | 50-key lookup | When to use |
 |----------|---------------|-------------|
-| `operator[]` (default) | slow (~240 us) | 1-2 lookups only |
-| `m.get_items(specs, out)` | fast (~31 us) | Known key list, one-shot extract |
+| `operator[]` (lazy: `force_prefetch(false)`) | slow (~185 us) | 1-2 lookups only |
+| `m.get_items(specs, out)` | fast (~40 us) | Known key list, one-shot extract |
 | `m.prefetch()` + `operator[]` | fastest (~16 us) | Many lookups, unknown key set |
 
 ```cpp
@@ -332,8 +332,8 @@ Encoder choice:
 
 | Encoder | Buffer | Speed | When to use |
 |---------|--------|-------|-------------|
-| `encoder(buf)` | caller-provided | fastest (1.2x QCBOR C) | Known size, performance-critical |
-| `dynamic_encoder` | auto heap buffer | 2-5x slower | Unknown size, one-off encoding |
+| `encoder(buf)` | caller-provided | fastest (~1x QCBOR C) | Known size, performance-critical |
+| `dynamic_encoder` | auto heap buffer | ~2-4x slower (large byte-string copies cost more) | Unknown size, one-off encoding |
 
 ---
 
@@ -1238,6 +1238,15 @@ hardware-float-disabled QCBOR (`QCBOR_OPT_DISABLE_FLOAT_HW_USE=ON`) makes the
 tests configure fail with an explicit error. A C compiler is required when tests
 are enabled (QCBOR is compiled as C). Network access to GitHub is required for
 the initial build.
+
+Benchmarks are opt-in and are not registered with CTest. Build the
+`qcborpp_bench` target and run the binary directly with the `[bench]` tag
+(multi-config generators place it under the configuration subdirectory):
+
+```bash
+cmake --build build --target qcborpp_bench
+./build/tests/qcborpp_bench "[bench]"
+```
 
 ---
 
