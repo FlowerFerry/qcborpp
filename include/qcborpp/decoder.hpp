@@ -472,6 +472,19 @@ private:
             QCBORDecodeContext* ctx,
             const std::vector<item_spec>& specs,
             std::vector<decoded_item>& out);
+
+    /** Validate every batch spec: a spec must carry either an integer label
+     *  or a non-null text label (an empty text string is valid). A label-less
+     *  spec would leave QCBORItem::uLabelType at QCBOR_TYPE_NONE, which is
+     *  QCBOR's end-of-list sentinel: MapSearch stops scanning there and
+     *  returns every later spec untouched (success with fabricated zero
+     *  values). Returns errc::unexpected_type for an invalid spec. */
+    static std::error_code validate_item_specs(
+            const std::vector<item_spec>& specs);
+
+    /** Convert one validated item_spec into a zero-initialized QCBOR search
+     *  entry (uDataType set to the requested type, label fields filled). */
+    static void fill_spec_item(const item_spec& spec, QCBORItem& out);
 };
 
 inline decoder::entered_map_token::~entered_map_token() {
@@ -2765,6 +2778,12 @@ inline decoded_item decoder::lookup_text_item(std::string_view key) {
 }
 
 inline decoded_item decoder::convert_item(const QCBORItem& item) {
+    // QCBOR marks a not-found entry (and some error paths) by zeroing only
+    // uDataType and uLabelType; the surrounding struct can still carry a
+    // zeroed tag array that must not be counted as four valid tags.
+    if (item.uDataType == QCBOR_TYPE_NONE)
+        return decoded_item{};
+
     decoded_item di;
     di.type = static_cast<cbor_type>(item.uDataType);
     di.label_type = static_cast<cbor_type>(item.uLabelType);
@@ -2900,6 +2919,31 @@ inline std::error_code decoder::get_items_in_map(const std::vector<item_spec>& s
     return impl_get_items_in_map(specs, out);
 }
 
+inline std::error_code decoder::validate_item_specs(
+        const std::vector<item_spec>& specs) {
+    for (const item_spec& spec : specs) {
+        // Reject on the pointer, not on the first character: an empty text
+        // label ("") is a valid CBOR map key.
+        if (!spec.is_int_label && spec.label_str == nullptr)
+            return make_error_code(errc::unexpected_type);
+    }
+    return {};
+}
+
+inline void decoder::fill_spec_item(const item_spec& spec, QCBORItem& out) {
+    out = QCBORItem{};
+    if (spec.is_int_label) {
+        out.uLabelType = QCBOR_TYPE_INT64;
+        out.label.int64 = spec.label_int;
+    } else {
+        // Validated beforehand: label_str is non-null here.
+        out.uLabelType = QCBOR_TYPE_TEXT_STRING;
+        out.label.string.ptr = spec.label_str;
+        out.label.string.len = strlen(spec.label_str);
+    }
+    out.uDataType = static_cast<uint8_t>(spec.type);
+}
+
 inline std::error_code decoder::get_items_in_map_chunked(
         QCBORDecodeContext* ctx,
         const std::vector<item_spec>& specs,
@@ -2914,6 +2958,12 @@ inline std::error_code decoder::get_items_in_map_chunked(
 
     out.clear();
     if (specs.empty()) return {};
+
+    // Validate the whole batch before issuing any QCBOR call so an invalid
+    // spec never yields partial results or side effects on the context.
+    if (const std::error_code spec_ec = validate_item_specs(specs))
+        return spec_ec;
+
     out.reserve(specs.size());
 
     std::vector<QCBORItem> items;
@@ -2923,19 +2973,8 @@ inline std::error_code decoder::get_items_in_map_chunked(
                                  : kMaxSpecsPerCall;
         // Zero-initialize: the trailing entry is the QCBOR_TYPE_NONE sentinel.
         items.assign(count + 1, QCBORItem{});
-        for (size_t i = 0; i < count; ++i) {
-            const item_spec& spec = specs[first + i];
-            QCBORItem& qi = items[i];
-            if (spec.is_int_label) {
-                qi.uLabelType = QCBOR_TYPE_INT64;
-                qi.label.int64 = spec.label_int;
-            } else if (spec.label_str) {
-                qi.uLabelType = QCBOR_TYPE_TEXT_STRING;
-                qi.label.string.ptr  = spec.label_str;
-                qi.label.string.len  = strlen(spec.label_str);
-            }
-            qi.uDataType = static_cast<uint8_t>(spec.type);
-        }
+        for (size_t i = 0; i < count; ++i)
+            fill_spec_item(specs[first + i], items[i]);
 
         QCBORDecode_GetItemsInMap(ctx, items.data());
         const QCBORError err = QCBORDecode_GetError(ctx);
@@ -2944,8 +2983,12 @@ inline std::error_code decoder::get_items_in_map_chunked(
             return make_error_code(static_cast<errc>(err));
         }
 
-        for (size_t i = 0; i < count; ++i)
+        for (size_t i = 0; i < count; ++i) {
+            // QCBOR marks a not-found request by zeroing only uDataType and
+            // uLabelType, leaving the zeroed search template's tag array;
+            // convert_item() turns a NONE entry into a clean empty item.
             out.push_back(convert_item(items[i]));
+        }
     }
     return {};
 }
@@ -2957,6 +3000,11 @@ inline std::error_code decoder::impl_get_items_in_map(
     out.clear();
     if (specs.empty())
         return {};
+
+    // Validate before EnterMap: a malformed request must not leave the
+    // context inside an entered map (error_state()/finish() stay clean).
+    if (const std::error_code spec_ec = validate_item_specs(specs))
+        return spec_ec;
 
     // Enter the map first (GetItemsInMap requires the context positioned at a map)
     QCBORDecode_EnterMap(&ctx_, nullptr);
