@@ -7,6 +7,7 @@
 #include <qcborpp/qcborpp.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <optional>
 #include <vector>
 
 using namespace qcborpp;
@@ -255,4 +256,225 @@ TEST_CASE("decoder: rewind", "[decoder][primitives]") {
     REQUIRE(int64_t(arr.next()) == 2);
     REQUIRE(int64_t(arr.next()) == 3);
     dec.finish();
+}
+
+// ============================================================================
+// R08: rewind() must restore wrapper state -- top-level entry state, array
+// traversal counters, indefinite size accounting, truncation detection and
+// lazy-proxy scope semantics.
+// Tag: [rewind][R08]
+// ============================================================================
+
+namespace {
+
+template <class F>
+void expect_rewind_code(errc code, F&& f) {
+    bool threw = false;
+    try { f(); }
+    catch (const error& e) {
+        threw = true;
+        INFO("got error code " << (int)e.code());
+        CHECK(e.code() == code);
+    }
+    CHECK(threw);
+}
+
+} // namespace
+
+TEST_CASE("R08: rewind after top-level scopes exit allows re-entry",
+          "[rewind][R08]") {
+    // {"a":1}: leave the top-level map scope, rewind, open it again.
+    const uint8_t map_data[] = {0xA1, 0x61, 'a', 0x01};
+    for (bool pf : {true, false}) {
+        INFO("force_prefetch=" << pf);
+        decoder dec{const_byte_span{map_data, sizeof(map_data)}};
+        dec.set_force_prefetch(pf);
+        {
+            auto m = dec.map();
+            REQUIRE(int64_t{m["a"]} == 1);
+        }
+        dec.rewind();
+
+        CHECK(dec.is_map());
+        CHECK(!dec.is_array());
+        {
+            auto m = dec.map();
+            CHECK(int64_t{m["a"]} == 1);
+        }
+        CHECK(!dec.finish());
+    }
+
+    // [10,20]: leave the top-level array scope, rewind, read it again.
+    const uint8_t arr_data[] = {0x82, 0x0A, 0x14};
+    decoder dec{const_byte_span{arr_data, sizeof(arr_data)}};
+    {
+        auto a = dec.array();
+        REQUIRE(int64_t{a.next()} == 10);
+        REQUIRE(int64_t{a.next()} == 20);
+        CHECK(a.done());
+    }
+    dec.rewind();
+
+    CHECK(dec.is_array());
+    CHECK(!dec.is_map());
+    {
+        auto a = dec.array();
+        CHECK(int64_t{a.next()} == 10);
+        CHECK(int64_t{a.next()} == 20);
+        CHECK(a.consumed() == 2);
+        CHECK(a.done());
+    }
+    CHECK(!dec.finish());
+}
+
+TEST_CASE("R08: in-scope rewind restarts array traversal state",
+          "[rewind][R08]") {
+    // Definite [1,2,3]: rewind in the middle of the array.
+    {
+        const uint8_t data[] = {0x83, 0x01, 0x02, 0x03};
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        {
+            auto a = dec.array();
+            REQUIRE(a.size() == 3);
+            REQUIRE(a.size_known());
+            CHECK(int64_t{a.next()} == 1);
+            CHECK(int64_t{a.next()} == 2);
+            CHECK(a.consumed() == 2);
+
+            dec.rewind();
+            CHECK(a.consumed() == 0);
+
+            CHECK(int64_t{a.next()} == 1);
+            CHECK(int64_t{a.next()} == 2);
+            CHECK(int64_t{a.next()} == 3);
+            CHECK(a.consumed() == 3);
+            CHECK(a.done());
+        }
+        CHECK(!dec.finish());
+    }
+
+    // Indefinite [1,2]: the size must not accumulate across a rewind.
+    {
+        const uint8_t data[] = {0x9F, 0x01, 0x02, 0xFF};
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        {
+            auto a = dec.array();
+            REQUIRE(a.is_indefinite());
+            CHECK(int64_t{a.next()} == 1);
+            CHECK(a.consumed() == 1);
+
+            dec.rewind();
+            CHECK(a.consumed() == 0);
+
+            CHECK(int64_t{a.next()} == 1);
+            CHECK(int64_t{a.next()} == 2);
+            CHECK(a.consumed() == 2);
+            CHECK(a.done());
+            CHECK(a.size_known());
+            CHECK(a.size() == 2);
+        }
+        CHECK(!dec.finish());
+    }
+
+    // {"arr":[1,2]}: rewind inside a nested array keeps the outer map alive
+    // and restarts only the current (inner) array traversal.
+    {
+        const uint8_t data[] = {0xA1, 0x63, 'a', 'r', 'r', 0x82, 0x01, 0x02};
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        {
+            auto m = dec.map();
+            auto a = m["arr"].as_array();
+            CHECK(int64_t{a.next()} == 1);
+            CHECK(a.consumed() == 1);
+
+            dec.rewind();
+            CHECK(a.consumed() == 0);
+
+            CHECK(int64_t{a.next()} == 1);
+            CHECK(int64_t{a.next()} == 2);
+            CHECK(a.consumed() == 2);
+            CHECK(a.done());
+        }
+        CHECK(!dec.finish());
+    }
+
+    // A live top-level scope still blocks a second top-level entry after an
+    // in-scope rewind: rewind did not clear the entry state.
+    {
+        const uint8_t data[] = {0xA1, 0x61, 'a', 0x01};
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        {
+            auto m = dec.map();
+            dec.rewind();
+            expect_rewind_code(errc::close_mismatch, [&] { (void)dec.map(); });
+            CHECK(int64_t{m["a"]} == 1);
+        }
+        CHECK(!dec.finish());
+    }
+}
+
+TEST_CASE("R08: rewind keeps truncated-array detection", "[rewind][R08]") {
+    // Declares two elements, only one is present.
+    const uint8_t data[] = {0x82, 0x01};
+    decoder dec{const_byte_span{data, sizeof(data)}};
+    {
+        auto a = dec.array();
+        REQUIRE(a.size() == 2);
+        REQUIRE(a.size_known());
+        REQUIRE(!a.is_indefinite());
+        CHECK(int64_t{a.next()} == 1);
+        CHECK(a.consumed() == 1);
+
+        dec.rewind();
+        CHECK(a.consumed() == 0);
+
+        CHECK(int64_t{a.next()} == 1);
+        CHECK(a.consumed() == 1);
+        // The second element does not exist in the input. A stale consumed_
+        // count (2 >= declared 2) would make done() return true instead of
+        // reporting hit_end.
+        expect_rewind_code(errc::hit_end, [&] { (void)a.done(); });
+    }
+    CHECK(dec.finish().value() == (int)errc::no_more_items);
+}
+
+TEST_CASE("R08: rewind and lazy proxy scope semantics", "[rewind][R08]") {
+    // In-scope rewind keeps the scope: a lazy map proxy taken before the
+    // rewind still resolves against the same, still-entered map.
+    {
+        const uint8_t data[] = {0xA1, 0x61, 'a', 0x01}; // {"a":1}
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        dec.set_force_prefetch(false);
+        {
+            auto m = dec.map();
+            auto p = m["a"];
+            REQUIRE(!p.is_resolved());
+            dec.rewind();
+            CHECK(int64_t{p} == 1);
+            dec.rewind();
+            CHECK(int64_t{p} == 1);
+        }
+        CHECK(!dec.finish());
+    }
+
+    // After the top-level scope exits, rewind() restores top-level entry but
+    // does not revive a lazy proxy from the exited scope.
+    {
+        const uint8_t data[] = {0xA1, 0x61, 'a', 0x01}; // {"a":1}
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        dec.set_force_prefetch(false);
+        std::optional<item_proxy> old;
+        {
+            auto m = dec.map();
+            old = m["a"];
+        }
+        dec.rewind();
+        expect_rewind_code(errc::map_not_entered,
+                           [&] { (void)int64_t{*old}; });
+        {
+            auto m = dec.map();
+            CHECK(int64_t{m["a"]} == 1);
+        }
+        CHECK(!dec.finish());
+    }
 }

@@ -72,8 +72,10 @@ class decoder {
         return id;
     }
     void pop_scope() noexcept {
-        if (!scope_stack_.empty())
+        if (!scope_stack_.empty()) {
+            array_states_.erase(scope_stack_.back());
             scope_stack_.pop_back();
+        }
     }
     scope_id current_scope_id() const noexcept {
         return scope_stack_.empty() ? invalid_scope_id : scope_stack_.back();
@@ -109,6 +111,60 @@ class decoder {
         chain_segment(std::shared_ptr<chain_segment> p, decoder& d, scope_id sid)
             : parent(std::move(p)), token(std::make_shared<entered_map_token>(d, sid)) {}
     };
+
+    // State shared between an array_scope and the bare container proxy that
+    // array_scope::next() hands out. The container header stays pending in
+    // the decode stream (not consumed by next()); the proxy records the kind
+    // and cursor offset of that header and may enter it exactly once.
+    struct container_proxy_state {
+        cbor_type type     = cbor_type::none;  ///< Container kind peeked by next().
+        size_t    offset   = 0;                ///< Cursor offset of the header.
+        bool      pending  = true;             ///< Not yet entered.
+        bool      consumed = false;            ///< Entered successfully.
+    };
+
+    // Traversal state of a live array_scope. Shared with the decoder's scope
+    // registry so an in-scope rewind() can restart the innermost array's
+    // counting without reaching into the array_scope object (which may move).
+    struct array_traversal_state {
+        bool     indefinite = false;  ///< Indefinite-length array.
+        bool     size_known = false;  ///< True when count is a reliable total.
+        size_t   declared   = 0;      ///< Definite-length header count.
+        size_t   count      = 0;      ///< Value exposed by array_scope::size().
+        size_t   consumed   = 0;      ///< Items handed out by next().
+        std::shared_ptr<container_proxy_state> pending;  ///< Last container proxy.
+    };
+
+    std::unordered_map<scope_id, std::shared_ptr<array_traversal_state>>
+        array_states_;
+
+    // Create and register the traversal state for a freshly entered array
+    // scope. Called by the array_scope constructor while array_count_ /
+    // array_indefinite_ still describe that array.
+    std::shared_ptr<array_traversal_state> register_array_state(scope_id sid) {
+        auto st = std::make_shared<array_traversal_state>();
+        st->indefinite = array_indefinite_;
+        st->size_known = !array_indefinite_;
+        st->declared   = array_indefinite_ ? 0 : static_cast<size_t>(array_count_);
+        st->count      = st->declared;
+        array_states_.emplace(sid, st);
+        return st;
+    }
+
+    // QCBOR rewind inside a bounded array positions the cursor right after the
+    // array header and resets its count cursor. Mirror that in the wrapper:
+    // restart consumed/size accounting and invalidate any container proxy
+    // that still pointed into the pre-rewind pass.
+    static void reset_array_state(array_traversal_state& st) noexcept {
+        if (st.pending) {
+            st.pending->pending = false;
+            st.pending->consumed = true;
+            st.pending.reset();
+        }
+        st.consumed = 0;
+        st.size_known = !st.indefinite;
+        st.count = st.indefinite ? 0 : st.declared;
+    }
 
     void check_err() {
         auto e = QCBORDecode_GetError(&ctx_);
@@ -349,10 +405,29 @@ public:
     /**
      * @brief  Rewind the decode cursor to the beginning.
      *
-     * Allows re-decoding the same CBOR data without constructing a new
-     * decoder.
+     * When scopes are still open, only the innermost bounded container is
+     * rewound (like QCBORDecode_Rewind) and its traversal counters restart;
+     * lazy label proxies taken before the rewind stay usable. A pending
+     * container proxy from array_scope::next() is invalidated.
+     *
+     * After every scope has exited, the cursor returns to the start of the
+     * input and the top-level entry state is restored so map()/array() can
+     * enter the document again; proxies from the exited scopes stay invalid.
      */
-    void rewind() { QCBORDecode_Rewind(&ctx_); check_err(); }
+    void rewind() {
+        QCBORDecode_Rewind(&ctx_);
+        check_err();
+        if (scope_stack_.empty()) {
+            top_set_ = false;
+            top_map_ = false;
+            array_count_ = 0;
+            array_indefinite_ = false;
+            return;
+        }
+        auto it = array_states_.find(current_scope_id());
+        if (it != array_states_.end())
+            reset_array_state(*it->second);
+    }
 
     /**
      * @brief  Configure a memory pool for indefinite-length string allocation.
@@ -765,9 +840,15 @@ class item_proxy {
     // Entered map levels owned by this chained proxy. Shared with descendants
     // so intermediate temporaries cannot exit a level still in use.
     std::shared_ptr<decoder::chain_segment> chain_;
+    // Pending container proxy state (non-null only for bare container proxies
+    // produced by array_scope::next()).
+    std::shared_ptr<decoder::container_proxy_state> container_state_;
 
-    item_proxy(decoder& d, decoder::scope_id sid) noexcept
-        : dec_(&d), scope_id_(sid) {}
+    // Bare container proxy from array_scope::next(): the container header is
+    // still pending in the stream and may be entered exactly once.
+    item_proxy(decoder& d, decoder::scope_id sid,
+               std::shared_ptr<decoder::container_proxy_state> st) noexcept
+        : dec_(&d), scope_id_(sid), container_state_(std::move(st)) {}
 
     item_proxy(decoder& d, const decoded_item& di, decoder::scope_id sid) noexcept
         : dec_(&d), scope_id_(sid), cached_(di), has_cached_(true) {}
@@ -839,6 +920,15 @@ class item_proxy {
 
     // Fetch the item behind a label-only proxy (lazy path) and convert it.
     decoded_item fetch_item() const;
+
+    // Validate a bare container proxy from array_scope::next(): it must be
+    // still pending, of the expected container kind, and the cursor must
+    // still sit at the recorded container header. Throws
+    // errc::unexpected_type without touching the decoder's error state.
+    void check_pending_container(cbor_type expected) const;
+
+    // Mark the pending container proxy consumed after a successful Enter*.
+    void mark_container_consumed() noexcept;
 
     // Enter this proxy's value as a map and return a child proxy that owns the
     // entered level until the chain is destroyed.
@@ -1416,25 +1506,17 @@ class array_scope {
     decoder* dec_;
     decoder::scope_id scope_id_ = decoder::invalid_scope_id;
     bool     exited_ = false;
-    bool     indefinite_ = false;
-    mutable bool     size_known_ = false;
-    mutable size_t   count_ = 0;
-    mutable size_t   consumed_ = 0;
+    /** Traversal counters shared with the decoder's rewind bookkeeping. */
+    std::shared_ptr<decoder::array_traversal_state> state_;
     /** Entered parent levels owned by a chained item_proxy. */
     std::shared_ptr<decoder::chain_segment> parent_chain_;
 
-    array_scope(decoder& d, decoder::scope_id sid) noexcept
-        : dec_(&d), scope_id_(sid)
-        , indefinite_(d.array_indefinite_)
-        , size_known_(!indefinite_)
-        , count_(indefinite_ ? 0 : static_cast<size_t>(d.array_count_)) {}
+    array_scope(decoder& d, decoder::scope_id sid)
+        : dec_(&d), scope_id_(sid), state_(d.register_array_state(sid)) {}
 
     array_scope(decoder& d, decoder::scope_id sid,
-                std::shared_ptr<decoder::chain_segment> parent_chain) noexcept
-        : dec_(&d), scope_id_(sid)
-        , indefinite_(d.array_indefinite_)
-        , size_known_(!indefinite_)
-        , count_(indefinite_ ? 0 : static_cast<size_t>(d.array_count_))
+                std::shared_ptr<decoder::chain_segment> parent_chain)
+        : dec_(&d), scope_id_(sid), state_(d.register_array_state(sid))
         , parent_chain_(std::move(parent_chain)) {}
 
 public:
@@ -1480,16 +1562,16 @@ public:
      *
      * @return The item count, or 0 when an indefinite array is not complete.
      */
-    size_t size() const noexcept { return size_known_ ? count_ : 0; }
+    size_t size() const noexcept { return state_->size_known ? state_->count : 0; }
 
     /** @brief True for an indefinite-length CBOR array. */
-    bool is_indefinite() const noexcept { return indefinite_; }
+    bool is_indefinite() const noexcept { return state_->indefinite; }
 
     /** @brief True when size() is a reliable total. */
-    bool size_known() const noexcept { return size_known_; }
+    bool size_known() const noexcept { return state_->size_known; }
 
     /** @brief Number of items consumed so far. */
-    size_t consumed() const noexcept { return consumed_; }
+    size_t consumed() const noexcept { return state_->consumed; }
 
     /**
      * @brief  Access the parent decoder.
@@ -1797,8 +1879,7 @@ inline array_scope::~array_scope() {
 
 inline array_scope::array_scope(array_scope&& o) noexcept
     : dec_(o.dec_), scope_id_(o.scope_id_), exited_(o.exited_)
-    , indefinite_(o.indefinite_), size_known_(o.size_known_)
-    , count_(o.count_), consumed_(o.consumed_)
+    , state_(std::move(o.state_))
     , parent_chain_(std::move(o.parent_chain_))
     { o.dec_ = nullptr; o.scope_id_ = decoder::invalid_scope_id; }
 
@@ -1809,8 +1890,7 @@ inline array_scope& array_scope::operator=(array_scope&& o) noexcept {
             try { dec_->exit_array(); } catch (...) {}
         }
         dec_ = o.dec_; scope_id_ = o.scope_id_; exited_ = o.exited_;
-        indefinite_ = o.indefinite_; size_known_ = o.size_known_;
-        count_ = o.count_; consumed_ = o.consumed_;
+        state_ = std::move(o.state_);
         parent_chain_ = std::move(o.parent_chain_);
         o.dec_ = nullptr;
         o.scope_id_ = decoder::invalid_scope_id;
@@ -1822,7 +1902,7 @@ inline bool array_scope::done() const {
     QCBORItem item;
     QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &item);
     if (e == QCBOR_ERR_NO_MORE_ITEMS) {
-        if (indefinite_) {
+        if (state_->indefinite) {
             // QCBOR returns NO_MORE_ITEMS both for a real break and for a
             // truncated input.  At a real break the nesting count cursor is
             // zero; with no break it remains UINT16_MAX.
@@ -1831,9 +1911,9 @@ inline bool array_scope::done() const {
                 ? nesting.pCurrent->u.ma.uCountCursor : UINT16_MAX;
             if (remaining == UINT16_MAX)
                 throw error(errc::hit_end);
-            count_ = consumed_;
-            size_known_ = true;
-        } else if (consumed_ < count_) {
+            state_->count = state_->consumed;
+            state_->size_known = true;
+        } else if (state_->consumed < state_->count) {
             throw error(errc::hit_end);
         }
         return true;
@@ -1852,6 +1932,12 @@ inline bool array_scope::done() const {
 
 inline item_proxy array_scope::next() {
     dec_->require_current_scope(scope_id_);
+    // A container proxy from a previous next() keeps its header pending in
+    // the stream. Consuming another item now would silently discard the
+    // nested container, so reject until the pending proxy is entered.
+    if (state_->pending && state_->pending->pending)
+        throw error(errc::unexpected_type,
+                    "previous container element has not been entered");
     QCBORItem peek;
     QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &peek);
     if (e != QCBOR_SUCCESS) {
@@ -1861,13 +1947,19 @@ inline item_proxy array_scope::next() {
         dec_->check_err();
     }
     if (peek.uDataType == QCBOR_TYPE_MAP || peek.uDataType == QCBOR_TYPE_ARRAY) {
-        // Container: bare proxy. as_map()/as_array() call Enter* to consume header.
-        ++consumed_;
-        return item_proxy{*dec_, scope_id_};
+        // Container: bare proxy. as_map()/as_array() call Enter* to consume
+        // the header. Record kind and cursor offset so the proxy can be
+        // entered exactly once and wrong-kind attempts stay unconsumed.
+        auto st = std::make_shared<decoder::container_proxy_state>();
+        st->type = static_cast<cbor_type>(peek.uDataType);
+        st->offset = UsefulInputBuf_Tell(&dec_->raw_ctx()->InBuf);
+        state_->pending = st;
+        ++state_->consumed;
+        return item_proxy{*dec_, scope_id_, std::move(st)};
     }
     // Scalar: VGetNext consumes + cache for getters.
     decoded_item di = dec_->v_get_next();
-    ++consumed_;
+    ++state_->consumed;
     return item_proxy{*dec_, di, scope_id_};
 }
 
@@ -2141,20 +2233,64 @@ inline bool item_proxy::as_bool() const {
 
 // ── item_proxy sub-structures ──
 
+inline void item_proxy::check_pending_container(cbor_type expected) const {
+    if (!container_state_ || !container_state_->pending ||
+        container_state_->consumed) {
+        throw error(errc::unexpected_type,
+                    "container proxy has already been consumed");
+    }
+    if (container_state_->type != expected) {
+        throw error(errc::unexpected_type,
+                    "container proxy kind does not match the value");
+    }
+    // The recorded header offset catches a cursor that moved away from the
+    // pending container without entering it.
+    if (UsefulInputBuf_Tell(&dec_->raw_ctx()->InBuf) != container_state_->offset) {
+        throw error(errc::unexpected_type,
+                    "array cursor is no longer at the pending container");
+    }
+}
+
+inline void item_proxy::mark_container_consumed() noexcept {
+    if (container_state_) {
+        container_state_->pending = false;
+        container_state_->consumed = true;
+    }
+}
+
 inline map_scope item_proxy::as_map() {
     if (is_special_text_key())
         throw error(errc::unexpected_type,
                     "empty or NUL-containing text key cannot be entered as a container");
     dec_->require_current_scope(scope_id_);
     const bool chained = static_cast<bool>(chain_);
+
+    // Validate the value kind BEFORE any Enter* call. A cached scalar proxy
+    // has no label, so an unchecked EnterMap would consume whatever follows
+    // it in the stream instead of the scalar itself.
+    if (has_cached_) {
+        check_cache_type(cbor_type::map);
+    } else if (!is_int_label_ && !has_text_label_) {
+        check_pending_container(cbor_type::map);
+    }
+
     if (is_int_label_) {
+        QCBORItem check{};
+        QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
+                                  QCBOR_TYPE_MAP, &check);
+        dec_->auto_rewind_check();
         QCBORDecode_EnterMapFromMapN(dec_->raw_ctx(), int_label_);
     } else if (has_text_label_) {
+        QCBORItem check{};
+        QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
+                                   QCBOR_TYPE_MAP, &check);
+        dec_->auto_rewind_check();
         QCBORDecode_EnterMapFromMapSZ(dec_->raw_ctx(), str_label_.c_str());
     } else {
         QCBORDecode_EnterMap(dec_->raw_ctx(), nullptr);
     }
     dec_->auto_rewind_check();
+    mark_container_consumed();
     dec_->map_depth_++;
     const decoder::scope_id child_id = dec_->push_scope();
     map_scope ms = chained ? map_scope{*dec_, child_id, chain_}
@@ -2170,25 +2306,30 @@ inline array_scope item_proxy::as_array() {
                     "empty or NUL-containing text key cannot be entered as a container");
     dec_->require_current_scope(scope_id_);
     const bool chained = static_cast<bool>(chain_);
+
+    // See as_map(): reject a non-array value before touching the cursor.
+    if (has_cached_) {
+        check_cache_type(cbor_type::array);
+    } else if (!is_int_label_ && !has_text_label_) {
+        check_pending_container(cbor_type::array);
+    }
+
     QCBORItem item{};
     if (is_int_label_) {
         QCBORDecode_GetItemInMapN(dec_->raw_ctx(), int_label_,
                                   QCBOR_TYPE_ARRAY, &item);
-        QCBORError e = QCBORDecode_GetError(dec_->raw_ctx());
-        if (e != QCBOR_SUCCESS)
-            throw error(static_cast<errc>(e));
+        dec_->auto_rewind_check();
         QCBORDecode_EnterArrayFromMapN(dec_->raw_ctx(), int_label_);
     } else if (has_text_label_) {
         QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
                                    QCBOR_TYPE_ARRAY, &item);
-        QCBORError e = QCBORDecode_GetError(dec_->raw_ctx());
-        if (e != QCBOR_SUCCESS)
-            throw error(static_cast<errc>(e));
+        dec_->auto_rewind_check();
         QCBORDecode_EnterArrayFromMapSZ(dec_->raw_ctx(), str_label_.c_str());
     } else {
         QCBORDecode_EnterArray(dec_->raw_ctx(), &item);
     }
     dec_->auto_rewind_check();
+    mark_container_consumed();
     dec_->array_depth_++;
     dec_->array_count_ = item.val.uCount;
     dec_->array_indefinite_ = (item.val.uCount == UINT16_MAX);
