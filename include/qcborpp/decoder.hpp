@@ -953,6 +953,15 @@ class item_proxy {
                                    std::initializer_list<cbor_type> tagged,
                                    std::initializer_list<cbor_type> content,
                                    tag_requirement req);
+
+    // Shared rule for decimal fraction (tag 4) and bigfloat (tag 5): only the
+    // tagged structured types decoded by convert_item are accepted (untagged
+    // content arrays are rejected for every tag_requirement), extra tags are
+    // handled by tag_requirement_ok(), and the stored exp_and_mantissa is
+    // returned unchanged — integer or raw bignum magnitude.
+    static bool decimal_or_bigfloat_ok(const decoded_item& di,
+                                       bool is_decimal,
+                                       tag_requirement req);
     static int64_t cached_epoch_value(const decoded_item& di, decoder& dec);
     static int64_t epoch_from_double(double d, decoder& dec);
 
@@ -1471,25 +1480,29 @@ public:
     /**
      * @brief  Extract a decimal fraction (tag 4).
      *
-     * The mantissa must fit in int64_t. For bignum mantissa, use
-     * as_decimal_fraction() with tag_requirement::optional_tag and check
-     * is_bignum() on the result, or catch the error.
+     * The mantissa is returned as stored by the decoder: an int64_t for
+     * integer mantissas, or the raw big-endian magnitude bytes for bignum
+     * mantissas (check is_bignum() / as_big_num()). Prefetch, array and lazy
+     * access all return the same representation and apply the same tag rules;
+     * untagged two-element arrays are not accepted as decimal fractions.
      *
      * @param tag_req  Tag requirement.
-     * @return exp_and_mantissa with exponent and integer mantissa.
-     * @throws error if mantissa is a bignum that overflows int64_t.
+     * @return exp_and_mantissa with exponent (base-10) and integer or bignum
+     *         mantissa.
+     * @throws error on type/tag mismatch.
      */
     exp_and_mantissa as_decimal_fraction(tag_requirement tag_req = tag_requirement::must_be_tag) const;
 
     /**
      * @brief  Extract a bigfloat (tag 5).
      *
-     * The mantissa must fit in int64_t. For bignum mantissa, see
-     * as_decimal_fraction() note.
+     * Same mantissa representation and tag rules as as_decimal_fraction():
+     * integer mantissa or raw bignum magnitude bytes, exponent is base-2.
      *
      * @param tag_req  Tag requirement.
-     * @return exp_and_mantissa with exponent (base-2) and integer mantissa.
-     * @throws error if mantissa is a bignum that overflows int64_t.
+     * @return exp_and_mantissa with exponent (base-2) and integer or bignum
+     *         mantissa.
+     * @throws error on type/tag mismatch.
      */
     exp_and_mantissa as_bigfloat(tag_requirement tag_req = tag_requirement::must_be_tag) const;
 
@@ -2624,86 +2637,50 @@ inline const_byte_span item_proxy::as_bignum() const {
     return {static_cast<const uint8_t*>(result.ptr), result.len};
 }
 
+inline bool item_proxy::decimal_or_bigfloat_ok(
+        const decoded_item& di, bool is_decimal, tag_requirement req) {
+    // Content set is intentionally empty: an untagged two-element array is
+    // not accepted as a decimal fraction / bigfloat in either mode.
+    if (is_decimal)
+        return tag_requirement_ok(
+            di, {cbor_type::decimal_fraction,
+                 cbor_type::decimal_fraction_pos_bignum,
+                 cbor_type::decimal_fraction_neg_bignum},
+            {}, req);
+    return tag_requirement_ok(
+        di, {cbor_type::bigfloat,
+             cbor_type::bigfloat_pos_bignum,
+             cbor_type::bigfloat_neg_bignum},
+        {}, req);
+}
+
 inline exp_and_mantissa item_proxy::as_decimal_fraction(tag_requirement tag_req) const {
-    // Cache fast path — convert_item now caches exp_mantissa.
+    // Single path for prefetch, array and lazy access: resolve to a
+    // decoded_item (convert_item preserves integer vs raw bignum mantissa)
+    // and apply the shared tag rules.
+    decoded_item di;
     if (has_cached_) {
         check_cached_present();
-        const bool allow_extra =
-            (static_cast<uint8_t>(tag_req) &
-             static_cast<uint8_t>(tag_requirement::allow_additional)) != 0;
-        if (!allow_extra && cached_.tag_count != 0) {
-            dec_->raise_type_error();
-            return exp_and_mantissa{0, 0};
-        }
-        if (cached_.type != cbor_type::decimal_fraction &&
-            cached_.type != cbor_type::decimal_fraction_pos_bignum &&
-            cached_.type != cbor_type::decimal_fraction_neg_bignum) {
-            dec_->raise_type_error();
-        }
-        // These cbor_types are always tagged — must_not_be_tag is an error.
-        if (tag_req == tag_requirement::must_not_be_tag) {
-            dec_->raise_type_error();
-        }
-        return cached_.value.exp_mantissa;
-    }
-    // QCBOR's decimal-fraction path can report a missing label as
-    // UNEXPECTED_TYPE (61); probe the label first so it stays
-    // LABEL_NOT_FOUND (68) like the other lazy getters.
-    dec_->require_current_scope(scope_id_);
-    if (is_int_label_ || has_text_label_)
-        (void)type();
-    // Map-path fallback: use QCBOR Spiffy.
-    int64_t mantissa = 0, exponent = 0;
-    if (is_int_label_) {
-        QCBORDecode_GetDecimalFractionInMapN(dec_->raw_ctx(), int_label_,
-            static_cast<uint8_t>(tag_req), &mantissa, &exponent);
-    } else if (has_text_label_) {
-        QCBORDecode_GetDecimalFractionInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
-            static_cast<uint8_t>(tag_req), &mantissa, &exponent);
+        di = cached_;
     } else {
-        QCBORDecode_GetDecimalFraction(dec_->raw_ctx(),
-            static_cast<uint8_t>(tag_req), &mantissa, &exponent);
+        di = fetch_item();   // throws label_not_found (68) on missing keys
     }
-    dec_->auto_rewind_check();
-    return exp_and_mantissa{exponent, mantissa};
+    if (!decimal_or_bigfloat_ok(di, true, tag_req))
+        dec_->raise_type_error();
+    return di.value.exp_mantissa;
 }
 
 inline exp_and_mantissa item_proxy::as_bigfloat(tag_requirement tag_req) const {
-    // Cache fast path — convert_item now caches exp_mantissa.
+    decoded_item di;
     if (has_cached_) {
         check_cached_present();
-        const bool allow_extra =
-            (static_cast<uint8_t>(tag_req) &
-             static_cast<uint8_t>(tag_requirement::allow_additional)) != 0;
-        if (!allow_extra && cached_.tag_count != 0) {
-            dec_->raise_type_error();
-            return exp_and_mantissa{0, 0};
-        }
-        if (cached_.type != cbor_type::bigfloat &&
-            cached_.type != cbor_type::bigfloat_pos_bignum &&
-            cached_.type != cbor_type::bigfloat_neg_bignum) {
-            dec_->raise_type_error();
-        }
-        if (tag_req == tag_requirement::must_not_be_tag) {
-            dec_->raise_type_error();
-        }
-        return cached_.value.exp_mantissa;
-    }
-    // Map-path fallback: use QCBOR Spiffy.
-    dec_->require_current_scope(scope_id_);
-    int64_t mantissa = 0, exponent = 0;
-    if (is_int_label_) {
-        QCBORDecode_GetBigFloatInMapN(dec_->raw_ctx(), int_label_,
-            static_cast<uint8_t>(tag_req), &mantissa, &exponent);
-    } else if (has_text_label_) {
-        QCBORDecode_GetBigFloatInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
-            static_cast<uint8_t>(tag_req), &mantissa, &exponent);
+        di = cached_;
     } else {
-        QCBORDecode_GetBigFloat(dec_->raw_ctx(),
-            static_cast<uint8_t>(tag_req), &mantissa, &exponent);
+        di = fetch_item();
     }
-    dec_->auto_rewind_check();
-    return exp_and_mantissa{exponent, mantissa};
+    if (!decimal_or_bigfloat_ok(di, false, tag_req))
+        dec_->raise_type_error();
+    return di.value.exp_mantissa;
 }
 
 inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requirement tag_req) const {

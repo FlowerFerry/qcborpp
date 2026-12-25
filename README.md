@@ -439,6 +439,13 @@ available from `type()` (`pos_bignum` / `neg_bignum`). The low-level
 `enc.add_decimal_fraction`, and `enc.add_bigfloat` helpers emit the same
 tagged values for top-level use.
 
+`as_decimal_fraction()` / `as_bigfloat()` keep the mantissa representation of
+the encoded value: integer mantissas come back via `as_integer()`, bignum
+mantissas come back as the raw magnitude bytes via `as_big_num()` (no
+conversion to int64_t and no overflow error). Prefetch, array, and lazy access
+use the same rules; untagged two-element arrays are rejected for decimal
+fraction / bigfloat even with `optional_tag` or `must_not_be_tag`.
+
 ### Integer-Keyed Maps
 
 ```cpp
@@ -1117,7 +1124,7 @@ decoder dec(const_byte_span data);
 
 Float-to-integer conversion in `get_int64()` / `get_uint64()` uses a saturating rule: finite in-range values are rounded half away from zero; `NaN` becomes 0; `+/-Inf` and out-of-range values saturate to the target type's bounds. `get_uint64()` wraps negative values that fit in `int64_t` and maps values below `INT64_MIN` to 0.
 
-Tagged `as_*()` getters enforce the same type/tag rules in the prefetch cache, the array path, and the lazy path. The default is `tag_requirement::must_be_tag`; pass `optional_tag` or `must_not_be_tag` to accept the untagged content type, and add `allow_additional` to permit extra outer tags. `as_uuid()` requires tag 37 and exactly 16 bytes. `as_mime_data()` reports `is_binary = true` for tag 257 and `false` for tag 36.
+Tagged `as_*()` getters enforce the same type/tag rules in the prefetch cache, the array path, and the lazy path. The default is `tag_requirement::must_be_tag`; pass `optional_tag` or `must_not_be_tag` to accept the untagged content type, and add `allow_additional` to permit extra outer tags. Exception: `as_decimal_fraction()` / `as_bigfloat()` only accept the tagged structured types — an untagged two-element array is not valid content for them (all tag requirements reject it). `as_uuid()` requires tag 37 and exactly 16 bytes. `as_mime_data()` reports `is_binary = true` for tag 257 and `false` for tag 36.
 
 #### `array_scope` — returned by `dec.array()`
 | Method | Description |

@@ -73,6 +73,7 @@ add_executable(qcborpp_tests
     test_int_key_iteration.cpp
     test_byte_string_keys.cpp
     test_wrapped_cbor.cpp
+    test_decimal_bigfloat_rules.cpp
     test_decoder_tagged.cpp
     test_tagged_contract.cpp
     test_recoverable_errors.cpp
