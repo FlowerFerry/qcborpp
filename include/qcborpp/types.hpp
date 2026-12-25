@@ -239,14 +239,22 @@ struct decoded_item {
     /** CBOR type of the map label (if this item was map-accessed). */
     cbor_type label_type = cbor_type::none;
 
-    /** Value union — access the member corresponding to type. */
+    /** Value union — access the member corresponding to type.
+     *
+     *  const_byte_span is deliberately the first member: value{} only
+     *  initializes the first member of a union, and items without a payload
+     *  (none, null, undef) leave the union in that default state while
+     *  callers read value.bytes (data() == nullptr, size() == 0).  With any
+     *  other member first, that span's length field is indeterminate padding
+     *  and Clang returns garbage for size() (MSVC/GCC happen to zero the
+     *  whole union). */
     union {
+        const_byte_span bytes;
         int64_t     int64_val;
         uint64_t    uint64_val;
         double      double_val;
         float       float_val;
         bool        bool_val;
-        const_byte_span bytes;
         std::string_view text;
         exp_and_mantissa exp_mantissa;
         epoch_date  epoch_date_val;

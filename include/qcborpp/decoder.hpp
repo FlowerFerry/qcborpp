@@ -3101,7 +3101,9 @@ inline decoded_item decoder::convert_item(const QCBORItem& item) {
         break;
     case QCBOR_TYPE_NULL:
     case QCBOR_TYPE_UNDEF:
-        // null and undef carry no payload; leave value zeroed.
+        // null and undef carry no payload; leave value at its default state.
+        // value.bytes is the union's first member, so the default
+        // initialization already gives data() == nullptr and size() == 0.
         break;
     case QCBOR_TYPE_TEXT_STRING:
         di.value.text = std::string_view(
