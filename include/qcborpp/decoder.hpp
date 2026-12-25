@@ -607,8 +607,12 @@ class map_scope {
     std::vector<std::pair<int64_t, decoded_item>> int_cache_;
     /** Label type (INT64 or UINT64) for each int_cache_ entry. */
     std::vector<uint8_t> int_label_types_;
+    /** Prefetch cache: byte-string label -> decoded_item (binary-safe). */
+    std::unordered_map<std::string, decoded_item> byte_cache_;
     /** Text labels seen more than once during prefetch. */
     std::unordered_set<std::string> duplicate_text_keys_;
+    /** Byte-string labels seen more than once during prefetch. */
+    std::unordered_set<std::string> duplicate_byte_keys_;
     /** (label type, bits) seen more than once during prefetch. */
     std::vector<std::pair<uint8_t, int64_t>> duplicate_int_keys_;
     bool prefetched_ = false;
@@ -623,7 +627,8 @@ class map_scope {
     }
 
     bool has_duplicate_keys() const {
-        return !duplicate_text_keys_.empty() || !duplicate_int_keys_.empty();
+        return !duplicate_text_keys_.empty() || !duplicate_int_keys_.empty() ||
+               !duplicate_byte_keys_.empty();
     }
 
     bool is_duplicate_text(std::string_view key) const {
@@ -1676,7 +1681,9 @@ inline map_scope::map_scope(map_scope&& o) noexcept
     , last_label_(std::move(o.last_label_))
     , cache_(std::move(o.cache_)), int_cache_(std::move(o.int_cache_))
     , int_label_types_(std::move(o.int_label_types_))
+    , byte_cache_(std::move(o.byte_cache_))
     , duplicate_text_keys_(std::move(o.duplicate_text_keys_))
+    , duplicate_byte_keys_(std::move(o.duplicate_byte_keys_))
     , duplicate_int_keys_(std::move(o.duplicate_int_keys_))
     , prefetched_(o.prefetched_), prefetch_error_(o.prefetch_error_)
     , parent_chain_(std::move(o.parent_chain_))
@@ -1693,7 +1700,9 @@ inline map_scope& map_scope::operator=(map_scope&& o) noexcept {
         cache_           = std::move(o.cache_);
         int_cache_       = std::move(o.int_cache_);
         int_label_types_ = std::move(o.int_label_types_);
+        byte_cache_      = std::move(o.byte_cache_);
         duplicate_text_keys_ = std::move(o.duplicate_text_keys_);
+        duplicate_byte_keys_ = std::move(o.duplicate_byte_keys_);
         duplicate_int_keys_  = std::move(o.duplicate_int_keys_);
         prefetched_      = o.prefetched_;
         prefetch_error_  = o.prefetch_error_;
@@ -1716,6 +1725,17 @@ inline QCBORError map_scope::prefetch_cb(void* ctx, const QCBORItem* item) {
         (void)it;
         if (!inserted)
             self->duplicate_text_keys_.insert(std::move(label));
+    } else if (item->uLabelType == QCBOR_TYPE_BYTE_STRING) {
+        // Byte-string keys are binary-safe and distinct from text keys with
+        // the same bytes; keep them in a separate cache so they are counted
+        // and duplicate-checked without affecting text lookups.
+        std::string label(static_cast<const char*>(item->label.string.ptr),
+                          item->label.string.len);
+        auto [it, inserted] = self->byte_cache_.emplace(
+            label, decoder::convert_item(*item));
+        (void)it;
+        if (!inserted)
+            self->duplicate_byte_keys_.insert(std::move(label));
     } else if (item->uLabelType == QCBOR_TYPE_INT64 ||
                item->uLabelType == QCBOR_TYPE_UINT64) {
         const int64_t bits = item->label.int64;
@@ -1820,7 +1840,7 @@ inline size_t map_scope::size() {
     rethrow_prefetch_error();
     if (has_duplicate_keys())
         throw error(errc::duplicate_label);
-    return cache_.size() + int_cache_.size();
+    return cache_.size() + int_cache_.size() + byte_cache_.size();
 }
 
 inline bool map_scope::contains(std::string_view key) {
