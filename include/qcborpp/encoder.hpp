@@ -542,103 +542,11 @@ class encoder {
     void close_map_noexcept() noexcept { QCBOREncode_CloseMap(&ctx_); }
     void close_array_noexcept() noexcept { QCBOREncode_CloseArray(&ctx_); }
 
-    // ── init-list helpers ──────────────────────────────────────────────
-
-    /** Determine whether a list of cbor_ref elements forms a map
-     *  (all are 2-element [string, value] pairs).
-     *  @return false for empty lists (empty → map is handled by caller). */
-    static bool is_map_list(const cbor_ref* items, size_t count) noexcept {
-        if (count == 0) return false;
-        for (size_t i = 0; i < count; ++i) {
-            if (items[i].kind_ != cbor_ref::kind::list_v
-                || items[i].list_count() != 2
-                || items[i].list_data()[0].kind_ != cbor_ref::kind::string_v)
-                return false;
-        }
-        return true;
-    }
+    // ── shared cbor_ref writer ─────────────────────────────────────────
 
     /** Append any cbor_ref via the complete writer (used by map merge). */
-    void append_ref(const cbor_ref& ref) { encode_ref(ref); }
-
-    /** Encode a cbor_ref tree recursively into the encoder buffer. */
-    void encode_ref(const cbor_ref& ref) {
-        switch (ref.kind_) {
-        // ── scalars ──
-        case cbor_ref::kind::null_v:       add_null(); break;
-        case cbor_ref::kind::bool_v:       add_bool(ref.b_); break;
-        case cbor_ref::kind::int64_v:      add_int64(ref.i64_); break;
-        case cbor_ref::kind::uint64_v:     add_uint64(ref.u64_); break;
-        case cbor_ref::kind::double_v:     add_double(ref.d_); break;
-        case cbor_ref::kind::string_v:
-            add_text(std::string_view(ref.str_ptr_, ref.str_len_));
-            break;
-        case cbor_ref::kind::bytes_v:
-            add_bytes(const_byte_span{ref.bytes_ptr_, ref.bytes_len_});
-            break;
-        case cbor_ref::kind::time_point_v:
-            add_date_epoch(ref.i64_); break;
-        case cbor_ref::kind::days_v:
-            add_days_epoch(ref.i64_); break;
-
-        // ── deferred inference: list_v ──
-        case cbor_ref::kind::list_v: {
-            auto* items = ref.list_data();
-            auto  count = ref.list_count();
-            if (is_map_list(items, count)) {
-                open_map();
-                for (size_t i = 0; i < count; ++i) {
-                    auto& pair = items[i];
-                    encode_ref(pair.list_data()[0]);  // key
-                    encode_ref(pair.list_data()[1]);  // value
-                }
-                close_map();
-            } else {
-                open_array();
-                for (size_t i = 0; i < count; ++i)
-                    encode_ref(items[i]);
-                close_array();
-            }
-            break;
-        }
-
-        // ── forced collection types ──
-        case cbor_ref::kind::array_v: {
-            auto* items = ref.list_data();
-            auto  count = ref.list_count();
-            open_array();
-            for (size_t i = 0; i < count; ++i)
-                encode_ref(items[i]);
-            close_array();
-            break;
-        }
-        case cbor_ref::kind::map_v: {
-            auto* items = ref.list_data();
-            auto  count = ref.list_count();
-            detail::validate_forced_map(ref, false);
-            open_map();
-            for (size_t i = 0; i < count; ++i) {
-                auto& pair = items[i];
-                encode_ref(pair.list_data()[0]);  // key (any type)
-                encode_ref(pair.list_data()[1]);  // value
-            }
-            close_map();
-            break;
-        }
-        case cbor_ref::kind::imap_v: {
-            auto* items = ref.list_data();
-            auto  count = ref.list_count();
-            detail::validate_forced_map(ref, true);
-            open_map();
-            for (size_t i = 0; i < count; ++i) {
-                auto& pair = items[i];
-                encode_ref(pair.list_data()[0]);  // key (integer)
-                encode_ref(pair.list_data()[1]);  // value
-            }
-            close_map();
-            break;
-        }
-        }
+    void append_ref(const cbor_ref& ref) {
+        detail::write_cbor_ref(*this, ref);
     }
 
 public:
@@ -670,14 +578,12 @@ public:
         // Empty initializer list produces an empty map
         top_set_ = true; top_map_ = true;
         QCBOREncode_OpenMap(&ctx_);
+        detail::validate_init_list_top_level(init,
+            "encoder(init_list): top-level elements must be "
+            "{key, value} pairs");
         for (auto& elem : init) {
-            // Each top-level element must be a 2-element [key, value] pair
-            if (elem.kind_ != cbor_ref::kind::list_v || elem.list_count() != 2)
-                throw error(errc::close_mismatch,
-                    "encoder(init_list): top-level elements must be "
-                    "{key, value} pairs");
-            encode_ref(elem.list_data()[0]);  // key
-            encode_ref(elem.list_data()[1]);  // value
+            detail::write_cbor_ref(*this, elem.list_data()[0]);
+            detail::write_cbor_ref(*this, elem.list_data()[1]);
         }
         QCBOREncode_CloseMap(&ctx_);
     }
@@ -802,21 +708,20 @@ public:
 
     /** @brief  Record an epoch-based date with optional tag 1. */
     encoder& add_date_epoch(int64_t sec, bool as_tag = true) {
-        if (as_tag) add_tag(1);
-        return add_int64(sec);
+        detail::write_date_epoch(*this, sec, as_tag);
+        return *this;
     }
 
     /** @brief  Record a std::chrono::system_clock::time_point as epoch date (tag 1). */
     encoder& add_date(std::chrono::system_clock::time_point tp, bool as_tag = true) {
-        return add_date_epoch(
-            std::chrono::duration_cast<std::chrono::seconds>(
-                tp.time_since_epoch()).count(), as_tag);
+        detail::write_date(*this, tp, as_tag);
+        return *this;
     }
 
     /** @brief  Record days since epoch with optional tag 100. */
     encoder& add_days_epoch(int64_t days, bool as_tag = true) {
-        if (as_tag) add_tag(100);
-        return add_int64(days);
+        detail::write_days_epoch(*this, days, as_tag);
+        return *this;
     }
 
     /** @brief  Record a std::chrono::duration in days as epoch days (tag 100).
@@ -827,114 +732,86 @@ public:
      */
     template<typename Rep, typename Period>
     encoder& add_days(std::chrono::duration<Rep, Period> dur, bool as_tag = true) {
-        return add_days_epoch(
-            static_cast<int64_t>(
-                std::chrono::duration_cast<
-                    std::chrono::duration<int64_t, std::ratio<86400>>>(dur).count()),
-            as_tag);
+        detail::write_days(*this, dur, as_tag);
+        return *this;
     }
     /** @brief  Record an RFC 3339 date string with optional tag 0. */
     encoder& add_date_string(std::string_view date, bool as_tag = true) {
-        if (as_tag) add_tag(0);
-        return add_text(date);
+        detail::write_date_string(*this, date, as_tag);
+        return *this;
     }
     /** @brief  Record a days-count string with optional tag 1004. */
     encoder& add_days_string(std::string_view date, bool as_tag = true) {
-        if (as_tag) add_tag(1004);
-        return add_text(date);
+        detail::write_days_string(*this, date, as_tag);
+        return *this;
     }
     /** @brief  Record a positive bignum with optional tag 2. */
     encoder& add_bignum_positive(const_byte_span bytes, bool as_tag = true) {
-        if (as_tag) add_tag(2);
-        return add_bytes(bytes);
+        detail::write_bignum_positive(*this, bytes, as_tag);
+        return *this;
     }
     /** @brief  Record a negative bignum with optional tag 3. */
     encoder& add_bignum_negative(const_byte_span bytes, bool as_tag = true) {
-        if (as_tag) add_tag(3);
-        return add_bytes(bytes);
+        detail::write_bignum_negative(*this, bytes, as_tag);
+        return *this;
     }
     /** @brief  Record a decimal fraction with optional tag 4. */
     encoder& add_decimal_fraction(int64_t mantissa, int64_t exp10, bool as_tag = true) {
-        if (as_tag) add_tag(4);
-        open_array();
-        add_int64(exp10);
-        add_int64(mantissa);
-        close_array();
+        detail::write_decimal_fraction(*this, mantissa, exp10, as_tag);
         return *this;
     }
     /** @brief  Record a decimal fraction with a bignum mantissa and optional tag 4. */
     encoder& add_decimal_fraction_bignum(const_byte_span mantissa, bool is_neg,
                                           int64_t exp10, bool as_tag = true) {
-        if (as_tag) add_tag(4);
-        open_array();
-        add_int64(exp10);
-        if (is_neg) add_tag(3);
-        else        add_tag(2);
-        add_bytes(mantissa);
-        close_array();
+        detail::write_decimal_fraction_bignum(*this, mantissa, is_neg, exp10, as_tag);
         return *this;
     }
     /** @brief  Record a bigfloat with optional tag 5. */
     encoder& add_bigfloat(int64_t mantissa, int64_t exp2, bool as_tag = true) {
-        if (as_tag) add_tag(5);
-        open_array();
-        add_int64(exp2);
-        add_int64(mantissa);
-        close_array();
+        detail::write_bigfloat(*this, mantissa, exp2, as_tag);
         return *this;
     }
     /** @brief  Record a bigfloat with a bignum mantissa and optional tag 5. */
     encoder& add_bigfloat_bignum(const_byte_span mantissa, bool is_neg,
                                   int64_t exp2, bool as_tag = true) {
-        if (as_tag) add_tag(5);
-        open_array();
-        add_int64(exp2);
-        if (is_neg) add_tag(3);
-        else        add_tag(2);
-        add_bytes(mantissa);
-        close_array();
+        detail::write_bigfloat_bignum(*this, mantissa, is_neg, exp2, as_tag);
         return *this;
     }
     /** @brief  Record a URI with optional tag 32. */
     encoder& add_uri(std::string_view uri, bool as_tag = true) {
-        if (as_tag) add_tag(32);
-        return add_text(uri);
+        detail::write_uri(*this, uri, as_tag);
+        return *this;
     }
     /** @brief  Record a base64-encoded string with optional tag 34. */
     encoder& add_b64_text(std::string_view b64, bool as_tag = true) {
-        if (as_tag) add_tag(34);
-        return add_text(b64);
+        detail::write_b64_text(*this, b64, as_tag);
+        return *this;
     }
     /** @brief  Record a base64url-encoded string with optional tag 33. */
     encoder& add_b64url_text(std::string_view b64url, bool as_tag = true) {
-        if (as_tag) add_tag(33);
-        return add_text(b64url);
+        detail::write_b64url_text(*this, b64url, as_tag);
+        return *this;
     }
     /** @brief  Record a regular expression pattern with optional tag 35. */
     encoder& add_regex(std::string_view regex, bool as_tag = true) {
-        if (as_tag) add_tag(35);
-        return add_text(regex);
+        detail::write_regex(*this, regex, as_tag);
+        return *this;
     }
     /** @brief  Record MIME-encoded data with optional tag 36. */
     encoder& add_mime_data(std::string_view data, bool as_tag = true) {
-        if (as_tag) add_tag(36);
-        return add_text(data);
+        detail::write_mime_data(*this, data, as_tag);
+        return *this;
     }
     /** @brief Record a binary UUID (exactly 16 bytes) with optional tag 37. */
     encoder& add_binary_uuid(const_byte_span uuid, bool as_tag = true) {
-        if (uuid.size() != 16)
-            throw error(errc::unexpected_type);
-        if (as_tag) add_tag(37);
-        return add_bytes(uuid);
+        detail::write_binary_uuid(*this, uuid, as_tag);
+        return *this;
     }
     /** @brief Record a textual UUID (32 hex digits or 8-4-4-4-12) with
      *         optional tag 37. */
     encoder& add_text_uuid(std::string_view text, bool as_tag = true) {
-        uint8_t bytes[16];
-        if (!parse_uuid_text(text, bytes))
-            throw error(errc::unexpected_type);
-        if (as_tag) add_tag(37);
-        return add_bytes(const_byte_span{bytes, sizeof(bytes)});
+        detail::write_text_uuid(*this, text, as_tag);
+        return *this;
     }
 
     // ── encoded insertion ──

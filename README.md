@@ -118,20 +118,23 @@ p.get_or(-1);                  // OK: scalar cached -> 42
 
 ```cpp
 // [{"x":1}, 42]
-decoder dec(data);
+decoder dec_scalar(data);
 item_proxy scalar([&]() {
-    auto a = dec.array();
+    auto a = dec_scalar.array();
     { auto inner = a.next().as_map(); (void)inner; } // consume the map
     return a.next();           // cached scalar 42
 }());
 scalar.get_or(-1);             // OK -> 42
 
+// A decoder enters its top-level container only once: a second dec.array()
+// throws close_mismatch (5). Use a fresh decoder for another traversal.
+decoder dec_container(data);
 item_proxy container([&]() {
-    auto a = dec.array();
+    auto a = dec_container.array();
     return a.next();           // bare map proxy
 }());
 container.is_resolved();       // false
-container.as_map();            // throws: array_scope is gone
+container.as_map();            // throws map_not_entered: array_scope is gone
 ```
 
 ### Decoder, input buffer and memory pool
@@ -238,7 +241,7 @@ auto data = enc.finish();  // const_byte_span
 
 ### Encoding (dynamic)
 ```cpp
-// dynamic_encoder: auto-sizing buffer, two-pass deferred encoding
+// dynamic_encoder: auto-sizing buffer, deferred encoding
 dynamic_encoder enc;
 
 {
@@ -303,19 +306,20 @@ auto m = dec.map();              // does NOT prefetch — lazy mode
 auto v = m["key1"].get_or(0);   // Spiffy lookup, no cache build
 ```
 
-Decoding a map with many key lookups has three strategies:
+Decoding a map with many key lookups has three strategies. Note that
+`force_prefetch` defaults to `true`, so plain `dec.map()` + `m[key]` is already
+a prefetched cache hit; the slow lazy `operator[]` scan is the
+`force_prefetch(false)` mode, not the default:
 
 | Strategy | 50-key lookup | When to use |
 |----------|---------------|-------------|
-| `operator[]` (lazy: `force_prefetch(false)`) | slow (~185 us) | 1-2 lookups only |
+| `auto m = dec.map()` (default auto-prefetch) + `operator[]` | fastest (~16 us) | Many lookups, unknown key set |
 | `m.get_items(specs, out)` | fast (~40 us) | Known key list, one-shot extract |
-| `m.prefetch()` + `operator[]` | fastest (~16 us) | Many lookups, unknown key set |
+| `dec.set_force_prefetch(false)` + `operator[]` | slow (~185 us) | 1-2 lookups only |
 
 ```cpp
-auto m = dec.map();
-
-// Option A: prefetch — future operator[] hits are O(1)
-m.prefetch();
+auto m = dec.map();          // prefetch already ran (force_prefetch defaults true)
+// m.prefetch();             // only needed when force_prefetch(false)
 auto v1 = int64_t{m["key1"]};
 auto v2 = int64_t{m["key2"]};
 // ... as many as needed
@@ -458,36 +462,51 @@ fraction / bigfloat even with `optional_tag` or `must_not_be_tag`.
 
 ```cpp
 // encode
-auto m = enc.map();
-m[1] = "first";
-m[2] = true;
-m[3] = 3.14;
+uint8_t buf[256];
+encoder enc(byte_span{buf, sizeof(buf)});
+{
+    auto m = enc.map();
+    m[1] = "first";
+    m[2] = true;
+    m[3] = 3.14;
+}
+auto data = enc.finish();
 
 // decode
+decoder dec(data);
+auto m = dec.map();
 auto v1 = std::string_view{m[1]};
 auto v2 = m[2].as_bool();
+auto v3 = double{m[3]};
 ```
 
 ### Complex Nesting — map → array → map
 
 ```cpp
 // encode
-auto m = enc.map();
+uint8_t buf[512];
+encoder enc(byte_span{buf, sizeof(buf)});
 {
-    auto arr = m["items"].array();
+    auto m = enc.map();
     {
-        auto item = arr.add_map();
-        item["id"] = 1;
-        item["name"] = "alpha";
-    }
-    {
-        auto item = arr.add_map();
-        item["id"] = 2;
-        item["name"] = "beta";
+        auto arr = m["items"].array();
+        {
+            auto item = arr.add_map();
+            item["id"] = 1;
+            item["name"] = "alpha";
+        }
+        {
+            auto item = arr.add_map();
+            item["id"] = 2;
+            item["name"] = "beta";
+        }
     }
 }
+auto data = enc.finish();
 
 // decode
+decoder dec(data);
+auto m = dec.map();
 auto items = m["items"].as_array();
 while (!items.done()) {
     auto item = items.next().as_map();
@@ -658,26 +677,41 @@ m.merge("expiry", std::chrono::duration<int, std::ratio<86400>>(30));
 
 ### Decode Performance — pick your strategy
 
-```cpp
-auto m = dec.map();
+Each strategy needs its own decoder: `dec.map()` auto-prefetches by default
+(`force_prefetch` defaults to `true`), so the lazy strategy must switch it off
+before entering the map.
 
+```cpp
 std::vector<std::string_view> keys = {"key1", "key2"};
-// Strategy A: prefetch (best for many lookups)
-m.prefetch();
-for (auto& key : keys) {                   // 50 keys → ~16 us
-    auto v = int64_t{m[key]};
+
+// Strategy A: default auto-prefetch — best for many lookups
+{
+    decoder dec(data);
+    auto m = dec.map();                    // prefetches the whole map on entry
+    for (auto& key : keys) {               // 50 keys → ~16 us
+        auto v = int64_t{m[key]};          // O(1) cache hit
+    }
 }
 
-// Strategy B: batch (best for known key list)
-std::vector<decoder::item_spec> specs = {
-    {0, "key1", cbor_type::int64, false},
-    {0, "key2", cbor_type::text_string, false},
-};
-std::vector<decoded_item> out;
-m.get_items(specs, out);                    // single pass for all keys
+// Strategy B: batch — best for a known key list
+{
+    decoder dec(data);
+    auto m = dec.map();
+    std::vector<decoder::item_spec> specs = {
+        {0, "key1", cbor_type::int64, false},
+        {0, "key2", cbor_type::text_string, false},
+    };
+    std::vector<decoded_item> out;
+    m.get_items(specs, out);               // single pass for all keys
+}
 
-// Strategy C: lazy (best for 1-2 lookups)
-auto v = int64_t{m["key1"]};               // scans on first access
+// Strategy C: lazy — best for 1-2 lookups
+{
+    decoder dec(data);
+    dec.set_force_prefetch(false);         // opt out of auto-prefetch
+    auto m = dec.map();                    // no cache build
+    auto v = int64_t{m["key1"]};           // QCBOR Spiffy single-key scan
+}
 ```
 
 ### Safe Decode: get_or, contains, size, for_each
@@ -986,7 +1020,7 @@ enc.add_bytes_ref(const_byte_span);     // store (ptr, len) only — no copy
 // — identical to encoder above.
 ```
 
-> **Performance note** — `dynamic_encoder` now tracks encoded size during recording and skips the sizing pass (Phase 1) when no `float` / `double` preferred operations are used. The fast path uses a conservative margin for container headers and falls back to full two-pass if the margin is exceeded.
+> **Performance note** — `dynamic_encoder` tracks the encoded size while recording and skips the sizing pass (Phase 1) when no `float` / `double` preferred operations are used. The fast path sizes its output buffer from the running estimate plus the recorded operation bytes (which absorb container header overhead) and replays once. There is no automatic fallback pass: if the replay still reports a QCBOR encode error (for example `buffer_too_small`), `finish()` throws it.
 
 ### Encoding Builders (template, work with both encoders)
 

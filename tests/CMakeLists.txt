@@ -139,6 +139,8 @@ add_executable(qcborpp_tests
     test_text_key_length.cpp
     test_array_scope_status.cpp
     test_array_readahead_pool.cpp
+    test_encoder_parity.cpp
+    test_readme_examples.cpp
     test_decoded_item_contract.cpp
     test_coverage_gap4.cpp
     test_wire_format.cpp
