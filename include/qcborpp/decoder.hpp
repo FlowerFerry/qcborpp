@@ -2827,9 +2827,10 @@ inline bool item_proxy::is_container() const {
 inline bool item_proxy::is_known_tagged_type(cbor_type t) noexcept {
     const auto v = static_cast<uint8_t>(t);
     // Tagged types: bignums (9-12), decimal_fraction/bigfloat (14-19),
-    // wrapped_cbor (36), text-tag group (44-49), binary_mime/days (76-78)
+    // wrapped_cbor (36) / wrapped_cbor_sequence (75), text-tag group (44-49),
+    // binary_mime/days (76-78)
     return (v >= 9 && v <= 12) || (v >= 14 && v <= 19)
-        || v == 36 || (v >= 44 && v <= 49) || (v >= 76 && v <= 78);
+        || v == 36 || (v >= 44 && v <= 49) || v == 75 || (v >= 76 && v <= 78);
 }
 
 inline item_proxy::tag_status
@@ -2866,6 +2867,7 @@ item_proxy::tag_status_of(const decoded_item& di, QCBORDecodeContext* ctx) {
     case cbor_type::bigfloat_neg_bignum:
         return {true, std::optional<uint64_t>(5)};
     case cbor_type::wrapped_cbor:          return {true, std::optional<uint64_t>(24)};
+    case cbor_type::wrapped_cbor_sequence: return {true, std::optional<uint64_t>(63)};
     case cbor_type::uri:                   return {true, std::optional<uint64_t>(32)};
     case cbor_type::base64url:             return {true, std::optional<uint64_t>(33)};
     case cbor_type::base64:                return {true, std::optional<uint64_t>(34)};
@@ -3067,8 +3069,9 @@ inline decoded_item decoder::convert_item(const QCBORItem& item) {
         di.value.bool_val = false;
         break;
     case QCBOR_TYPE_NULL:
-        break;
     case QCBOR_TYPE_UNDEF:
+        // null and undef carry no payload; leave value zeroed.
+        break;
     case QCBOR_TYPE_TEXT_STRING:
         di.value.text = std::string_view(
             static_cast<const char*>(item.val.string.ptr),
@@ -3076,6 +3079,15 @@ inline decoded_item decoder::convert_item(const QCBORItem& item) {
         break;
     case QCBOR_TYPE_BYTE_STRING:
     case QCBOR_TYPE_BINARY_MIME:
+        di.value.bytes = const_byte_span(
+            static_cast<const uint8_t*>(item.val.string.ptr),
+            item.val.string.len);
+        break;
+    // Wrapped CBOR (tag 24) and wrapped CBOR sequence (tag 63): QCBOR keeps
+    // the wrapped content bytes in val.string. (The upstream macro names use
+    // the QBCOR_TYPE_ spelling.)
+    case QBCOR_TYPE_WRAPPED_CBOR:
+    case QBCOR_TYPE_WRAPPED_CBOR_SEQUENCE:
         di.value.bytes = const_byte_span(
             static_cast<const uint8_t*>(item.val.string.ptr),
             item.val.string.len);
