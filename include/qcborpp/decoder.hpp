@@ -627,8 +627,6 @@ class map_scope {
     decoder* dec_;
     decoder::scope_id scope_id_ = decoder::invalid_scope_id;
     bool     exited_ = false;
-    /** The last label set for map lookups. */
-    std::string last_label_;
     /** Prefetch cache: label -> decoded_item, populated by prefetch(). */
     std::unordered_map<std::string, decoded_item> cache_;
     /** Prefetch cache: integer label -> decoded_item, populated by prefetch(). */
@@ -659,6 +657,10 @@ class map_scope {
     bool has_duplicate_keys() const {
         return !duplicate_text_keys_.empty() || !duplicate_int_keys_.empty() ||
                !duplicate_byte_keys_.empty();
+    }
+
+    bool is_duplicate_text(const std::string& key) const {
+        return duplicate_text_keys_.find(key) != duplicate_text_keys_.end();
     }
 
     bool is_duplicate_text(std::string_view key) const {
@@ -717,14 +719,14 @@ public:
      * @param key  The text label (string_view).
      * @return An item_proxy bound to this label.
      */
-    item_proxy operator[](std::string_view key);
+    item_proxy operator[](std::string_view key) const;
 
     /**
      * @brief  Look up an item by integer label.
      * @param key  The integer label.
      * @return An item_proxy bound to this label.
      */
-    item_proxy operator[](int64_t key);
+    item_proxy operator[](int64_t key) const;
 
     /**
      * @brief  Look up an item by int label.
@@ -734,7 +736,7 @@ public:
      * @param key  Integer label (promoted to int64_t).
      * @return An item_proxy bound to this label.
      */
-    item_proxy operator[](int key);
+    item_proxy operator[](int key) const;
 
     /**
      * @brief  Look up key and return its value, or a default if not found.
@@ -877,7 +879,7 @@ public:
      * @param key  Pointer to a null-terminated label string.
      * @return An item_proxy bound to this label.
      */
-    item_proxy operator[](const char* key);
+    item_proxy operator[](const char* key) const;
 
     /**
      * @brief  Batch-decode items from this map in one pass.
@@ -930,7 +932,7 @@ class item_proxy {
 
     // Cache hit with a string label: preserves label for as_map()/as_array() lookups.
     item_proxy(decoder& d, const decoded_item& di, std::string str_label,
-               decoder::scope_id sid) noexcept
+               decoder::scope_id sid)
         : dec_(&d), scope_id_(sid), has_text_label_(true)
         , str_label_(std::move(str_label)), cached_(di), has_cached_(true) {}
 
@@ -940,10 +942,10 @@ class item_proxy {
         : dec_(&d), scope_id_(sid), is_int_label_(true)
         , int_label_(int_label), cached_(di), has_cached_(true) {}
 
-    item_proxy(decoder& d, const std::string& label, bool is_int,
-               int64_t ilabel, decoder::scope_id sid) noexcept
+    item_proxy(decoder& d, std::string label, bool is_int,
+               int64_t ilabel, decoder::scope_id sid)
         : dec_(&d), scope_id_(sid), is_int_label_(is_int), has_text_label_(!is_int)
-        , int_label_(ilabel), str_label_(label) {}
+        , int_label_(ilabel), str_label_(std::move(label)) {}
 
     // Throw if cached_ type does not match expected, otherwise no-op.
     // Called from as_*() cached paths so get_or/try_get catch type mismatches.
@@ -1728,7 +1730,6 @@ inline map_scope::~map_scope() {
 
 inline map_scope::map_scope(map_scope&& o) noexcept
     : dec_(o.dec_), scope_id_(o.scope_id_), exited_(o.exited_)
-    , last_label_(std::move(o.last_label_))
     , cache_(std::move(o.cache_)), int_cache_(std::move(o.int_cache_))
     , int_label_types_(std::move(o.int_label_types_))
     , int_index_(std::move(o.int_index_))
@@ -1747,7 +1748,6 @@ inline map_scope& map_scope::operator=(map_scope&& o) noexcept {
             try { dec_->exit_map(); } catch (...) {}
         }
         dec_ = o.dec_; scope_id_ = o.scope_id_; exited_ = o.exited_;
-        last_label_ = std::move(o.last_label_);
         cache_           = std::move(o.cache_);
         int_cache_       = std::move(o.int_cache_);
         int_label_types_ = std::move(o.int_label_types_);
@@ -1830,32 +1830,32 @@ inline void map_scope::prefetch() {
         dec_->duplicate_keys_seen_ = true;
 }
 
-inline item_proxy map_scope::operator[](std::string_view key) {
+inline item_proxy map_scope::operator[](std::string_view key) const {
     rethrow_prefetch_error();
-    if (is_duplicate_text(key))
+    std::string label(key);
+    if (is_duplicate_text(label))
         throw error(errc::duplicate_label);
-    last_label_ = std::string(key);
     if (prefetched_) {
-        auto it = cache_.find(last_label_);
+        auto it = cache_.find(label);
         if (it != cache_.end())
-            return item_proxy{*dec_, it->second, last_label_, scope_id_};
+            return item_proxy{*dec_, it->second, std::move(label), scope_id_};
         // Key confirmed absent in prefetched map: return a sentinel
         // proxy with has_cached_=true, type=none so any attempt to
         // extract a value throws LABEL_NOT_FOUND without touching QCBOR.
         decoded_item di{};
-        return item_proxy{*dec_, di, last_label_, scope_id_};
+        return item_proxy{*dec_, di, std::move(label), scope_id_};
     }
     if (key.empty() || key.find('\0') != std::string_view::npos) {
         // SZ APIs cannot express an empty or embedded-NUL text label.
         // Resolve eagerly with the length-aware lookup so scalar getters
         // work; as_map()/as_array() reject such labels explicitly.
         dec_->require_current_scope(scope_id_);
-        return item_proxy{*dec_, dec_->lookup_text_item(key), last_label_, scope_id_};
+        return item_proxy{*dec_, dec_->lookup_text_item(key), std::move(label), scope_id_};
     }
-    return item_proxy{*dec_, last_label_, false, 0, scope_id_};
+    return item_proxy{*dec_, std::move(label), false, 0, scope_id_};
 }
 
-inline item_proxy map_scope::operator[](int64_t key) {
+inline item_proxy map_scope::operator[](int64_t key) const {
     rethrow_prefetch_error();
     if (is_duplicate_int(key))
         throw error(errc::duplicate_label);
@@ -1870,12 +1870,12 @@ inline item_proxy map_scope::operator[](int64_t key) {
     return item_proxy{*dec_, {}, true, key, scope_id_};
 }
 
-inline item_proxy map_scope::operator[](const char* key) {
+inline item_proxy map_scope::operator[](const char* key) const {
     return (*this)[std::string_view(key)];
 }
 
 // Delayed definition: map_scope::operator[](int) needs item_proxy complete
-inline item_proxy map_scope::operator[](int key) {
+inline item_proxy map_scope::operator[](int key) const {
     return (*this)[static_cast<int64_t>(key)];
 }
 
@@ -3325,26 +3325,22 @@ inline std::error_code decoder::impl_get_items_in_map(
 
 template<typename T>
 inline auto map_scope::get_or(std::string_view key, T def) const {
-    auto& self = const_cast<map_scope&>(*this);
-    return self[key].get_or(std::move(def));
+    return (*this)[key].get_or(std::move(def));
 }
 
 template<typename T>
 inline auto map_scope::get_or(int64_t key, T def) const {
-    auto& self = const_cast<map_scope&>(*this);
-    return self[key].get_or(std::move(def));
+    return (*this)[key].get_or(std::move(def));
 }
 
 template<typename T>
 inline std::optional<T> map_scope::try_get(std::string_view key) const {
-    auto& self = const_cast<map_scope&>(*this);
-    return self[key].template try_get<T>();
+    return (*this)[key].template try_get<T>();
 }
 
 template<typename T>
 inline std::optional<T> map_scope::try_get(int64_t key) const {
-    auto& self = const_cast<map_scope&>(*this);
-    return self[key].template try_get<T>();
+    return (*this)[key].template try_get<T>();
 }
 
 } // namespace qcborpp

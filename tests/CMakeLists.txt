@@ -146,6 +146,7 @@ add_executable(qcborpp_tests
     test_numeric_contract.cpp
     test_decoder_finish.cpp
     test_find_api.cpp
+    test_const_map_proxy.cpp
     test_main.cpp
 )
 
