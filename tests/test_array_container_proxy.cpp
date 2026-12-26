@@ -275,6 +275,9 @@ TEST_CASE("R07: tagged container elements still enter and validate",
         {
             auto a = dec.array();
             auto p = a.next();
+            CHECK(p.is_tag());
+            CHECK(p.tag_number() == 999);
+            CHECK_FALSE(p.is_resolved());
             expect_code(errc::unexpected_type, [&] { (void)p.as_map(); });
             CHECK(!dec.error_state());
             {
@@ -296,6 +299,9 @@ TEST_CASE("R07: tagged container elements still enter and validate",
         {
             auto a = dec.array();
             auto p = a.next();
+            CHECK(p.is_tag());
+            CHECK(p.tag_number() == 999);
+            CHECK_FALSE(p.is_resolved());
             expect_code(errc::unexpected_type, [&] { (void)p.as_array(); });
             CHECK(!dec.error_state());
             {
@@ -324,6 +330,51 @@ TEST_CASE("R07: tagged container elements still enter and validate",
         }
         CHECK(!dec.finish());
     }
+}
+
+TEST_CASE("chained map lookup consumes exactly one array element",
+          "[array_proxy][chained_lookup]") {
+    // [1, {"x": 2}, {3: 4}]
+    const uint8_t data[] = {0x83, 1, 0xA1, 0x61, 'x', 2, 0xA1, 3, 4};
+    decoder dec{const_byte_span{data, sizeof(data)}};
+    {
+        auto a = dec.array();
+        auto scalar = a.next();
+        expect_code(errc::unexpected_type, [&] { (void)scalar["x"]; });
+        auto first = a.next();
+        auto copy = first;
+        CHECK(first["x"].as_int64() == 2);
+        expect_code(errc::unexpected_type, [&] { (void)copy.type(); });
+        expect_code(errc::unexpected_type, [&] { (void)copy.tag_number(); });
+        expect_code(errc::unexpected_type, [&] { (void)copy[3]; });
+        CHECK(a.next()[3].as_int64() == 4);
+        CHECK(a.done());
+        CHECK_FALSE(dec.error_state());
+    }
+    CHECK_FALSE(dec.finish());
+}
+
+TEST_CASE("scalar lookups on an array's pending container leave its header intact",
+          "[array_proxy][get_or]") {
+    decoder dec{const_byte_span{kIndefOneArrScalar, sizeof(kIndefOneArrScalar)}};
+    {
+        auto a = dec.array();
+        auto p = a.next();
+        SECTION("numeric fallback") { CHECK(p.get_or(-1) == -1); }
+        SECTION("text") { expect_code(errc::unexpected_type, [&] { p.as_string(); }); }
+        SECTION("bytes") { expect_code(errc::unexpected_type, [&] { p.as_bytes(); }); }
+        SECTION("bool") { expect_code(errc::unexpected_type, [&] { p.as_bool(); }); }
+        SECTION("date") { expect_code(errc::unexpected_type, [&] { p.as_date_epoch(); }); }
+        SECTION("URI") { expect_code(errc::unexpected_type, [&] { p.as_uri(); }); }
+        SECTION("bignum") { expect_code(errc::unexpected_type, [&] { p.as_bignum(); }); }
+        SECTION("MIME") { expect_code(errc::unexpected_type, [&] { p.as_mime_data(); }); }
+        SECTION("UUID") { expect_code(errc::unexpected_type, [&] { p.as_uuid(); }); }
+        REQUIRE_FALSE(dec.error_state());
+        CHECK(p.as_array().next().as_int64() == 1);
+        CHECK(a.next().as_int64() == 2);
+        CHECK(a.done());
+    }
+    CHECK_FALSE(dec.finish());
 }
 
 TEST_CASE("R07: prefetched map proxies validate cached type before entry",

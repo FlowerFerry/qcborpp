@@ -238,15 +238,39 @@ class decoder {
         ++map_depth_;
         return push_scope();
     }
-    void exit_map() {
+    void exit_container(void (*exit_fn)(QCBORDecodeContext*)) {
         // VGetNext may have set uLastError to NO_MORE_ITEMS.
-        // Clear it so ExitMap (which checks uLastError first) can proceed.
+        // Clear it so the bounded exit can proceed.
         if (ctx_.uLastError == QCBOR_ERR_NO_MORE_ITEMS || ctx_.uLastError == QCBOR_ERR_HIT_END)
             ctx_.uLastError = QCBOR_SUCCESS;
-        QCBORDecode_ExitMap(&ctx_);
+
+        // QCBOR 1.2 consumes an indefinite parent's break on child exit
+        // without marking the parent complete. Cache the child's end using
+        // the same empty search that ExitMap/ExitArray would otherwise run.
+        // Only a byte consumed *past* that end is the parent's break.
+        uint16_t* parent_cursor = nullptr;
+        if (array_depth_ > 0 && scope_stack_.size() > 1) {
+            auto parent = array_states_.find(scope_stack_[scope_stack_.size() - 2]);
+            if (parent != array_states_.end() && parent->second->indefinite) {
+                auto& level = ctx_.nesting.pLevels[parent->second->nesting_index];
+                parent_cursor = &level.u.ma.uCountCursor;
+                if (ctx_.uMapEndOffsetCache == QCBOR_MAP_OFFSET_CACHE_INVALID) {
+                    QCBORItem sentinel{};
+                    QCBORDecode_GetItemsInMap(&ctx_, &sentinel);
+                    check_err();
+                }
+            }
+        }
+        const auto child_end = ctx_.uMapEndOffsetCache;
+        exit_fn(&ctx_);
         check_err();
-        --map_depth_;
+        if (parent_cursor && UsefulInputBuf_Tell(&ctx_.InBuf) == child_end + 1)
+            *parent_cursor = 0;
         pop_scope();
+    }
+    void exit_map() {
+        exit_container(QCBORDecode_ExitMap);
+        --map_depth_;
     }
     scope_id enter_array() {
         QCBORItem item;
@@ -258,12 +282,8 @@ class decoder {
         return push_scope();
     }
     void exit_array() {
-        if (ctx_.uLastError == QCBOR_ERR_NO_MORE_ITEMS || ctx_.uLastError == QCBOR_ERR_HIT_END)
-            ctx_.uLastError = QCBOR_SUCCESS;
-        QCBORDecode_ExitArray(&ctx_);
-        check_err();
+        exit_container(QCBORDecode_ExitArray);
         --array_depth_;
-        pop_scope();
     }
 
 public:
@@ -985,6 +1005,7 @@ class item_proxy {
     };
     static tag_status tag_status_of(const decoded_item& di,
                                     QCBORDecodeContext* ctx);
+    tag_status current_tag_status() const;
 
     // Cached tagged getters use the same tag/type rules as QCBOR's Spiffy
     // decode functions (CheckTagRequirement).
@@ -1011,7 +1032,7 @@ class item_proxy {
     // still pending, of the expected container kind, and the cursor must
     // still sit at the recorded container header. Throws
     // errc::unexpected_type without touching the decoder's error state.
-    void check_pending_container(cbor_type expected) const;
+    void check_pending_container(cbor_type expected = cbor_type::any) const;
 
     // Mark the pending container proxy consumed after a successful Enter*.
     void mark_container_consumed() noexcept;
@@ -2285,9 +2306,9 @@ inline decoded_item item_proxy::fetch_item() const {
         QCBORDecode_GetItemInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
                                    QCBOR_TYPE_ANY, &item);
     } else {
-        QCBORError e = QCBORDecode_GetNext(dec_->raw_ctx(), &item);
-        if (e != QCBOR_SUCCESS)
-            dec_->ctx_.uLastError = static_cast<uint8_t>(e);
+        // Array scalars are already cached. An uncached, unlabelled proxy
+        // is a container whose header must be left for as_map()/as_array().
+        dec_->raise_type_error();
     }
     dec_->auto_rewind_check();
     return decoder::convert_item(item);
@@ -2338,7 +2359,7 @@ inline std::string_view item_proxy::as_string() const {
     } else if (has_text_label_) {
         QCBORDecode_GetTextStringInMapSZ(dec_->raw_ctx(), str_label_.c_str(), &text);
     } else {
-        QCBORDecode_GetTextString(dec_->raw_ctx(), &text);
+        dec_->raise_type_error();
     }
     dec_->auto_rewind_check();
     return {static_cast<const char*>(text.ptr), text.len};
@@ -2353,7 +2374,7 @@ inline const_byte_span item_proxy::as_bytes() const {
     } else if (has_text_label_) {
         QCBORDecode_GetByteStringInMapSZ(dec_->raw_ctx(), str_label_.c_str(), &bytes);
     } else {
-        QCBORDecode_GetByteString(dec_->raw_ctx(), &bytes);
+        dec_->raise_type_error();
     }
     dec_->auto_rewind_check();
     return {static_cast<const uint8_t*>(bytes.ptr), bytes.len};
@@ -2377,7 +2398,7 @@ inline bool item_proxy::as_bool() const {
     } else if (has_text_label_) {
         QCBORDecode_GetBoolInMapSZ(dec_->raw_ctx(), str_label_.c_str(), &v);
     } else {
-        QCBORDecode_GetBool(dec_->raw_ctx(), &v);
+        dec_->raise_type_error();
     }
     dec_->auto_rewind_check();
     return v;
@@ -2391,7 +2412,7 @@ inline void item_proxy::check_pending_container(cbor_type expected) const {
         throw error(errc::unexpected_type,
                     "container proxy has already been consumed");
     }
-    if (container_state_->type != expected) {
+    if (expected != cbor_type::any && container_state_->type != expected) {
         throw error(errc::unexpected_type,
                     "container proxy kind does not match the value");
     }
@@ -2583,7 +2604,7 @@ inline std::string_view item_proxy::fn_name(tag_requirement tag_req) const { \
     } else if (has_text_label_) { \
         spiffy_fn##InMapSZ(dec_->raw_ctx(), str_label_.c_str(), static_cast<uint8_t>(tag_req), &result); \
     } else { \
-        spiffy_fn(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result); \
+        dec_->raise_type_error(); \
     } \
     dec_->auto_rewind_check(); \
     return {static_cast<const char*>(result.ptr), result.len}; \
@@ -2624,7 +2645,7 @@ inline int64_t item_proxy::fn_name(tag_requirement tag_req) const { \
     } else if (has_text_label_) { \
         spiffy_fn##InMapSZ(dec_->raw_ctx(), str_label_.c_str(), static_cast<uint8_t>(tag_req), &result); \
     } else { \
-        spiffy_fn(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result); \
+        dec_->raise_type_error(); \
     } \
     dec_->auto_rewind_check(); \
     return result; \
@@ -2683,8 +2704,7 @@ inline const_byte_span item_proxy::as_bignum() const {
         QCBORDecode_GetBignumInMapSZ(dec_->raw_ctx(), str_label_.c_str(),
             static_cast<uint8_t>(tag_requirement::must_be_tag), &result, &is_negative);
     } else {
-        QCBORDecode_GetBignum(dec_->raw_ctx(),
-            static_cast<uint8_t>(tag_requirement::must_be_tag), &result, &is_negative);
+        dec_->raise_type_error();
     }
     dec_->auto_rewind_check();
     (void)is_negative; // sign is reflected in type(), caller checks pos/neg_bignum
@@ -2766,7 +2786,7 @@ inline std::string_view item_proxy::as_mime_data(bool* is_binary, tag_requiremen
     } else if (has_text_label_) {
         QCBORDecode_GetMIMEMessageInMapSZ(dec_->raw_ctx(), str_label_.c_str(), static_cast<uint8_t>(tag_req), &result, &is_tag257);
     } else {
-        QCBORDecode_GetMIMEMessage(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result, &is_tag257);
+        dec_->raise_type_error();
     }
     dec_->auto_rewind_check();
     if (is_binary) *is_binary = is_tag257;
@@ -2794,7 +2814,7 @@ inline const_byte_span item_proxy::as_uuid(tag_requirement tag_req) const {
     } else if (has_text_label_) {
         QCBORDecode_GetBinaryUUIDInMapSZ(dec_->raw_ctx(), str_label_.c_str(), static_cast<uint8_t>(tag_req), &result);
     } else {
-        QCBORDecode_GetBinaryUUID(dec_->raw_ctx(), static_cast<uint8_t>(tag_req), &result);
+        dec_->raise_type_error();
     }
     dec_->auto_rewind_check();
     if (result.len != 16) {
@@ -2824,13 +2844,8 @@ inline cbor_type item_proxy::type() const {
         return static_cast<cbor_type>(item.uDataType);
     }
 
-    // Bare proxy (from array_scope::next() for containers):
-    // PeekNext to determine type without consuming the header
-    QCBORItem item;
-    QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &item);
-    if (e != QCBOR_SUCCESS)
-        throw error(static_cast<errc>(e));
-    return static_cast<cbor_type>(item.uDataType);
+    check_pending_container();
+    return container_state_->type;
 }
 
 inline bool item_proxy::is_int64()  const { return type() == cbor_type::int64; }
@@ -2913,9 +2928,9 @@ item_proxy::tag_status_of(const decoded_item& di, QCBORDecodeContext* ctx) {
     }
 }
 
-inline bool item_proxy::is_tag() const {
+inline item_proxy::tag_status item_proxy::current_tag_status() const {
     if (has_cached_)
-        return tag_status_of(cached_, dec_->raw_ctx()).has_tag;
+        return tag_status_of(cached_, dec_->raw_ctx());
 
     dec_->require_current_scope(scope_id_);
     QCBORItem item{};
@@ -2928,19 +2943,26 @@ inline bool item_proxy::is_tag() const {
                                    QCBOR_TYPE_ANY, &item);
         dec_->auto_rewind_check();
     } else {
+        check_pending_container();
         const QCBORError e = QCBORDecode_PeekNext(dec_->raw_ctx(), &item);
         if (e != QCBOR_SUCCESS)
             throw error(static_cast<errc>(e));
     }
 
     const decoded_item di = decoder::convert_item(item);
-    return tag_status_of(di, dec_->raw_ctx()).has_tag;
+    return tag_status_of(di, dec_->raw_ctx());
+}
+
+inline bool item_proxy::is_tag() const {
+    return current_tag_status().has_tag;
 }
 
 inline std::optional<uint64_t> item_proxy::tag_number() {
-    if (!has_cached_)
+    // A pending array element has no label to resolve. Peek at its header
+    // just as is_tag() does, leaving it available for as_map()/as_array().
+    if (!has_cached_ && !container_state_)
         resolve(); // may throw if out of scope
-    return tag_status_of(cached_, dec_->raw_ctx()).number;
+    return current_tag_status().number;
 }
 
 // ── item_proxy nested key chaining ──
@@ -2956,6 +2978,8 @@ inline item_proxy item_proxy::enter_child(bool int_subkey, int64_t ikey,
     } else if (has_text_label_) {
         QCBORDecode_EnterMapFromMapSZ(dec_->raw_ctx(), str_label_.c_str());
     } else {
+        // Only a pending array element can enter an unlabelled map.
+        check_pending_container(cbor_type::map);
         QCBORDecode_EnterMap(dec_->raw_ctx(), nullptr);
     }
     // EnterMap leaves QCBOR's error state set when the value is missing or
@@ -2964,7 +2988,7 @@ inline item_proxy item_proxy::enter_child(bool int_subkey, int64_t ikey,
     // enabled and thrown; hard errors stay sticky. On success this also
     // rewinds the newly entered map so key lookups start at its beginning.
     dec_->auto_rewind_check();
-
+    mark_container_consumed();
     dec_->map_depth_++;
     const decoder::scope_id child_id = dec_->push_scope();
     auto seg = std::make_shared<decoder::chain_segment>(chain_, *dec_, child_id);

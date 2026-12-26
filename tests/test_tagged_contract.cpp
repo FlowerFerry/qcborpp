@@ -181,6 +181,107 @@ TEST_CASE("R02: cached as_days_epoch matches QCBOR content rules",
     });
 }
 
+TEST_CASE("cached epoch overflow takes precedence over later lookup errors",
+          "[tagged_contract][error]") {
+    for (double value : {std::numeric_limits<double>::infinity(),
+                         -std::numeric_limits<double>::infinity(),
+                         std::numeric_limits<double>::quiet_NaN(),
+                         0x1p63, -0x1p63}) {
+        CAPTURE(value);
+        dynamic_encoder enc;
+        decoder dec{map_double(enc, value)};
+        {
+            auto m = dec.map();
+            auto missing = m["missing"];
+            expect_error([&] { (void)missing.get_uint64(); }, errc::label_not_found);
+            expect_error([&] { (void)missing.get_double(); }, errc::label_not_found);
+            CHECK_FALSE(dec.error_state());
+            expect_error([&] { (void)m["v"].as_date_epoch(tag_requirement::optional_tag); },
+                         errc::date_overflow);
+            expect_error([&] { (void)missing.get_double(); }, errc::date_overflow);
+            expect_error([&] { (void)m["v"].as_string(); }, errc::date_overflow);
+            CHECK(dec.error_state() == errc::date_overflow);
+        }
+        CHECK(dec.finish() == errc::date_overflow);
+    }
+}
+
+TEST_CASE("integer labels support tagged and untagged values before and after resolution",
+          "[tagged_contract][int_keys]") {
+    const uint8_t data[] = {
+        0xA6,
+        0x20, 0xF4,                                  // -1: false
+        2, 0x42, 0x00, 0xFF,                         // 2: h'00ff'
+        3, 0xC3, 0x42, 0x01, 0x23,                   // 3: negative bignum
+        4, 0xD9, 0x01, 0x01, 0x43, 'a', 0, 'b',     // 4: binary MIME
+        5, 0xD8, 37, 0x50, 0, 1, 2, 3, 4, 5, 6, 7,  // 5: UUID
+                           8, 9, 10, 11, 12, 13, 14, 15,
+        6, 0x81, 0x18, 42                            // 6: [42]
+    };
+    for (bool prefetch : {false, true}) {
+        CAPTURE(prefetch);
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        dec.set_force_prefetch(prefetch);
+        {
+            auto m = dec.map();
+            CHECK_FALSE(m[-1].as_bool());
+            CHECK_FALSE(m[-1].is_tag());
+            const auto bytes = m[2].as_bytes();
+            REQUIRE(bytes.size() == 2);
+            CHECK(bytes[0] == 0);
+            CHECK(bytes[1] == 0xFF);
+
+            auto number = m[3];
+            CHECK(number.type() == cbor_type::neg_bignum);
+            CHECK(number.is_tag());
+            CHECK(number.is_resolved() == prefetch);
+            const auto magnitude = number.as_bignum();
+            REQUIRE(magnitude.size() == 2);
+            CHECK(magnitude[0] == 1);
+            CHECK(magnitude[1] == 0x23);
+            CHECK(number.tag_number() == 3);
+            CHECK(number.is_resolved());
+            CHECK(number.as_bignum().data() == magnitude.data());
+
+            bool binary = false;
+            CHECK(m[4].as_mime_data(&binary) == std::string_view("a\0b", 3));
+            CHECK(binary);
+            const auto uuid = m[5].as_uuid();
+            REQUIRE(uuid.size() == 16);
+            for (size_t i = 0; i < uuid.size(); ++i)
+                CHECK(uuid[i] == i);
+
+            auto a = m[6].as_array();
+            CHECK(a.next().as_int64() == 42);
+            CHECK(a.done());
+        }
+        CHECK_FALSE(dec.finish());
+    }
+}
+
+TEST_CASE("folded text tags keep their exact tag number", "[tagged_contract]") {
+    dynamic_encoder enc;
+    enc.open_array()
+       .add_tag(0).add_text("2024-01-01T00:00:00Z")
+       .add_tag(33).add_text("YQ")
+       .add_tag(34).add_text("YQ==")
+       .add_tag(35).add_text("^a$")
+       .add_tag(1004).add_text("2024-01-01")
+       .close_array();
+    decoder dec{enc.finish()};
+    {
+        auto a = dec.array();
+        for (uint64_t tag : {0, 33, 34, 35, 1004}) {
+            CAPTURE(tag);
+            auto p = a.next();
+            CHECK(p.is_tag());
+            CHECK(p.tag_number() == tag);
+        }
+        CHECK(a.done());
+    }
+    CHECK_FALSE(dec.finish());
+}
+
 TEST_CASE("R02: cached as_mime_data distinguishes tag 36 and 257",
           "[tagged_contract][R02]") {
     dynamic_encoder text_enc;

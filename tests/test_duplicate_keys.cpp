@@ -112,6 +112,32 @@ TEST_CASE("R04: lazy duplicate lookup does not poison other keys",
           static_cast<int>(errc::duplicate_label));
 }
 
+TEST_CASE("find and integer iteration reject duplicates before returning any entries",
+          "[duplicate_keys][find_api]") {
+    // {"a": 1, 1: 2, "a": 3, 1: 4, 2: 5}
+    const uint8_t data[] = {0xA5, 0x61, 'a', 1, 1, 2, 0x61, 'a', 3, 1, 4, 2, 5};
+    for (bool prefetch : {false, true}) {
+        CAPTURE(prefetch);
+        decoder dec{const_byte_span{data, sizeof(data)}};
+        dec.set_force_prefetch(prefetch);
+        {
+            auto m = dec.map();
+            expect_error([&] { (void)m.find("a"); }, errc::duplicate_label);
+            expect_error([&] { (void)m.find(1); }, errc::duplicate_label);
+            int visits = 0;
+            auto visit = [&](const auto&, const decoded_item&) { ++visits; };
+            expect_error([&] { m.for_each_integer(visit); }, errc::duplicate_label);
+            CHECK(visits == 0);
+            const auto other = m.find(2);
+            REQUIRE(other.has_value());
+            CHECK(other->as_int64() == 5);
+        }
+        CHECK(dec.error_state() == errc::duplicate_label);
+        expect_error([&] { dec.finish_or_throw(); }, errc::duplicate_label);
+        CHECK(dec.is_finished());
+    }
+}
+
 TEST_CASE("R04: lazy contains/size cannot mask duplicates",
           "[duplicate_keys][R04]") {
     dynamic_encoder enc;

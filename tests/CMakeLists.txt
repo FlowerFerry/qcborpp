@@ -101,9 +101,12 @@ endif()
 add_executable(qcborpp_tests
     test_encoder_primitives.cpp
     test_encoder_compounds.cpp
+    test_encoder_state.cpp
     test_encoder_tagged.cpp
     test_decoder_primitives.cpp
     test_decoder_compounds.cpp
+    test_decoder_state.cpp
+    test_value_types.cpp
     test_error.cpp
     test_roundtrip.cpp
     test_coverage_gap.cpp
@@ -192,6 +195,7 @@ target_include_directories(qcborpp_no_tags_smoke PRIVATE
 
 target_compile_features(qcborpp_no_tags_smoke PRIVATE cxx_std_17)
 target_compile_definitions(qcborpp_no_tags_smoke PRIVATE QCBOR_DISABLE_TAGS)
+target_link_libraries(qcborpp_no_tags_smoke PRIVATE Catch2::Catch2WithMain)
 
 if(UNIX)
     target_link_libraries(qcborpp_no_tags_smoke PRIVATE m)

@@ -488,12 +488,15 @@ TEST_CASE("exp_and_mantissa: integer mantissa accessors", "[types][coverage3]") 
 }
 
 TEST_CASE("exp_and_mantissa: bignum mantissa accessors", "[types][coverage3]") {
-    // exp_and_mantissa is always constructed with integer mantissa;
-    // bignum is set by decoder internals. We test the accessor behavior
-    // on the integer path primarily.
-    exp_and_mantissa em(-3, 1);
+    const uint8_t magnitude[] = {0x01, 0x00, 0xff};
+    const auto em = exp_and_mantissa::from_bignum(-3, {magnitude, sizeof(magnitude)});
     CHECK(em.exponent == -3);
-    CHECK_FALSE(em.is_bignum());
+    REQUIRE(em.is_bignum());
+    CHECK_FALSE(em.as_integer().has_value());
+    const auto bytes = em.as_big_num();
+    REQUIRE(bytes.has_value());
+    CHECK(bytes->data() == magnitude);
+    CHECK(bytes->size() == sizeof(magnitude));
 }
 
 // ============================================================================

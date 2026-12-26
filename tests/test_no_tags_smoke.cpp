@@ -1,20 +1,47 @@
 /*
  * tests/test_no_tags_smoke.cpp
  *
- * Smoke test for a QCBOR_DISABLE_TAGS build.  Only tag-free types are
- * exercised; this file must compile and run with QCBOR_DISABLE_TAGS.
+ * QCBOR and the wrapper are compiled together with QCBOR_DISABLE_TAGS.
  */
+#include <catch2/catch_test_macros.hpp>
 #include <qcborpp/qcborpp.hpp>
 
-int main() {
-    qcborpp::dynamic_encoder enc;
-    enc.open_map();
-    enc.add_text("v");
-    enc.add_int64(42);
-    enc.close_map();
+using namespace qcborpp;
 
-    const qcborpp::const_byte_span data = enc.finish();
-    qcborpp::decoder dec(data);
-    auto m = dec.map();
-    return m["v"].as_int64() == 42 ? 0 : 1;
+TEST_CASE("tag-free values have no tag metadata in either lookup mode") {
+    dynamic_encoder enc;
+    enc.open_map().add_text("v").add_int64(42)
+       .add_int64(1).open_array().add_text("text").close_array().close_map();
+    const auto data = enc.finish();
+    for (bool prefetch : {false, true}) {
+        CAPTURE(prefetch);
+        decoder dec(data);
+        dec.set_force_prefetch(prefetch);
+        {
+            auto m = dec.map();
+            auto value = m["v"];
+            CHECK_FALSE(value.is_tag());
+            CHECK_FALSE(value.tag_number().has_value());
+            CHECK(value.as_int64() == 42);
+            auto a = m[1].as_array();
+            auto text = a.next();
+            CHECK_FALSE(text.is_tag());
+            CHECK(text.as_string() == "text");
+            CHECK(a.done());
+        }
+        CHECK_FALSE(dec.finish());
+    }
+}
+
+TEST_CASE("a tagged input reports tags_disabled instead of exposing its payload") {
+    const uint8_t tagged[] = {0xC1, 0x01}; // 1(1), epoch date
+    decoder dec{const_byte_span{tagged, sizeof(tagged)}};
+    try {
+        (void)dec.v_get_next();
+        FAIL("tagged input was accepted");
+    } catch (const error& e) {
+        CHECK(e.code() == errc::tags_disabled);
+    }
+    CHECK(dec.error_state() == errc::tags_disabled);
+    CHECK(dec.finish() == errc::tags_disabled);
 }
